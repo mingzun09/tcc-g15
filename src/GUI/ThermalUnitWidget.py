@@ -2,6 +2,7 @@ from typing import Callable, Optional, Tuple
 from PySide6 import QtCore, QtWidgets
 from GUI.QGauge import QGauge
 from GUI.AppColors import Colors
+from GUI.i18n import tr
 
 class ThermalUnitWidget(QtWidgets.QWidget):
     def __init__(self, parent: Optional[QtWidgets.QWidget], tempMinMax: Tuple[int,int], tempColorLimits: Optional[Tuple[int,int]], fanMinMax: Tuple[int,int], sliderMaxAndTick: Tuple[int,int]):
@@ -12,7 +13,8 @@ class ThermalUnitWidget(QtWidgets.QWidget):
         self._subTitle = QtWidgets.QLabel(self)
         self._subTitle.hide()
         self._subTitle.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-        self._subTitle.setToolTip("Triple left-click and Crtl+C to copy")
+        self._subTitle.setToolTip(tr("Triple left-click and Ctrl+C to copy",
+                                     "三击左键后按 Ctrl+C 复制"))
 
         self._tempBar, _tempBarLabel = self._makeGaugeWithLabel(tempMinMax, ' °C', tempColorLimits)
 
@@ -23,7 +25,7 @@ class ThermalUnitWidget(QtWidgets.QWidget):
         self._speedSlider.setMaximum(sliderMaxAndTick[0])
         self._speedSlider.setTickInterval(sliderMaxAndTick[1])
         self._speedSlider.setTickPosition(QtWidgets.QSlider.TicksBelow)
-        _speedSliderLabel = QtWidgets.QLabel("Fan Speed")
+        _speedSliderLabel = QtWidgets.QLabel(tr("Fan Speed", "风扇转速"))
         self._speedSliderDebounce = QtCore.QTimer()
         self._speedSliderDebounce.setInterval(500)
         self._speedSliderDebounce.setSingleShot(True)

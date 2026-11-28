@@ -1,5 +1,14 @@
 **/__pycache__
 **/.mypy_cache
 dist
+dist312
 build
+build312
 *.spec
+.deps
+.deps312
+.wheels
+.wheels312
+.tmp
+piptmp
+.venv

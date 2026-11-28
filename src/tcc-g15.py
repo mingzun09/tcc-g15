@@ -1,6 +1,7 @@
 # (c) github.com/AlexIII
 # GPLv3
 
+import os
 import sys
 from GUI.AppGUI import runApp, errorExit
 # from pyuac import main_requires_admin
@@ -20,12 +21,35 @@ def createAppLockFile():
     os.open(lockfile, os.O_CREAT | os.O_EXCL | os.O_RDWR)
         
 
+def batteryProbe() -> int:
+    """Diagnostic mode: dump the battery snapshot as JSON and exit."""
+    import json
+    import tempfile
+    from dataclasses import asdict
+    from Backend.BatteryMonitor import BatteryMonitor
+
+    snapshot = BatteryMonitor().read()
+    path = os.environ.get("TCC_G15_BATTERY_OUT")
+    if not path:
+        try:
+            path = os.path.join(tempfile.gettempdir(), "tcc-g15-battery.json")
+        except Exception:
+            path = os.path.abspath("tcc-g15-battery.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(asdict(snapshot), f, indent=2, ensure_ascii=False)
+    print(json.dumps(asdict(snapshot), indent=2, ensure_ascii=False))
+    print(f"Battery probe written to {path}")
+    return 0
+
+
 # @main_requires_admin
 def main():
+    if "--battery-probe" in sys.argv:
+        return batteryProbe()
     try:
         createAppLockFile()
     except:
-        errorExit("Another instance of this app is already running")
+        errorExit("程序已在运行 / Another instance of this app is already running")
         return 1
     startMinimized = "--minimized" in sys.argv
     return runApp(startMinimized)

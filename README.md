@@ -16,6 +16,14 @@ Open-source alternative to AWCC*
 
 **AWCC - "Alienware Control Center" is an app for thermal control that Dell ships with their G-series notebooks.*
 
+## Rust rewrite
+
+A Rust + egui rewrite lives in [`tcc-g15-rs`](tcc-g15-rs/). It adds battery
+charge/discharge power, battery temperature and health, dynamic remaining
+runtime while discharging, a Simplified Chinese UI, F9/G-key mode switching,
+an Inno Setup installer and optional autostart. See
+[`tcc-g15-rs/README.md`](tcc-g15-rs/README.md) for details.
+
 ## Target Platform
 
 OS: Windows 10/11.
@@ -38,6 +46,25 @@ Please report if it worked / didn't work for you. Your feedback is highly apprec
 - ✔️ Semi-manual fan speed control
 - ✔️ Option to automatically enable G-mode when GPU/CPU temperature reaches critical
 - ✔️ Support for keyboard G-mode hotkey
+- ✔️ Show battery charge/discharge power, temperature, state of charge and health
+  (design/full capacity, wear, cycle count)
+
+## Battery data
+
+The battery panel reads data from two Windows interfaces and combines them:
+
+- **Dell DDV WMI** (`root\wmi:DDVWmiMethodFunction`) — battery temperature,
+  current, voltage, design/full capacity, cycle count and chemistry. This is
+  the interface used by Dell Power Manager on recent Dell laptops and it
+  requires the app to run as administrator.
+- **Standard ACPI battery WMI** (`root\wmi:BatteryStatus`,
+  `BatteryStaticData`, `BatteryFullChargedCapacity`, ...) — charge/discharge
+  power and remaining capacity. Used as a fallback on non-Dell hardware and
+  for any field DDV does not report.
+
+"charge power" is the power flowing into the battery; "discharge power" is
+the power supplied by the battery (the system power draw while unplugged).
+Battery health is the full charge capacity divided by the design capacity.
 
 ## UI hints
 
@@ -50,6 +77,18 @@ Please report if it worked / didn't work for you. Your feedback is highly apprec
     G mode is On
 
 - Hover mouse pointer over a UI element to see its description
+
+## Language / 语言
+
+The UI follows the Windows display language automatically: a Chinese Windows
+system starts in Simplified Chinese, other systems start in English. You can
+switch languages from the tray menu under **Language / 语言**; the change takes
+effect after restarting the app. It can also be forced from the command line:
+
+```
+tcc-g15.exe --lang zh
+tcc-g15.exe --lang en
+```
 
 ## Limitations
 
@@ -86,6 +125,15 @@ python3 -m pip install -r ./requirements.txt
 python3 src\tcc-g15.py
 ```
 
+For battery diagnostics (useful when reporting a battery-related issue), run:
+
+```
+python3 src\tcc-g15.py --battery-probe
+```
+
+This writes a JSON snapshot to `%TEMP%\tcc-g15-battery.json`. Set
+`TCC_G15_BATTERY_OUT` to choose a different output path.
+
 ## About the AWCC Telemetry
 
 I know it's probably not going to surprise anyone, given the times we're living in, 
@@ -106,6 +154,12 @@ Big thanks to the amazing people who have contributed to the project:
 - @Dtwpurple, @WinterholdPrime, @Dhia-zorai, @fraPCI for compatibility reports
 
 ## Changelog
+
+- 1.7.0
+  - Add battery panel: charge/discharge power, temperature, state of charge,
+    health, design/full capacity, cycle count and chemistry
+  - Add battery information to the tray tooltip
+  - Add Simplified Chinese UI (auto-detected, tray menu switch, `--lang`)
 
 - 1.6.5
   - Update dependencies (dev)
