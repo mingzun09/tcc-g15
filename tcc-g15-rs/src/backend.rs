@@ -89,7 +89,7 @@ fn run(command_rx: Receiver<Command>, state_tx: Sender<SystemState>) {
         let cpu_rpm = awcc.fan_rpm(&con, 0);
         let gpu_rpm = awcc.fan_rpm(&con, 1);
         let runtime_hours = estimator.update(
-            battery_snapshot.status == BatteryStatus::Discharging,
+            !battery_snapshot.ac_online && battery_snapshot.status == BatteryStatus::Discharging,
             battery_snapshot.remaining_wh,
             battery_snapshot.discharge_power_w,
         );

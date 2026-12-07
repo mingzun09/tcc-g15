@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use wmi::{WMIConnection, WMIResult};
 
+#[path = "battery_device.rs"]
+mod battery_device;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BatteryStatus {
     Charging,
@@ -75,8 +78,8 @@ struct BatteryStatusRow {
     power_online: Option<bool>,
     charging: Option<bool>,
     discharging: Option<bool>,
-    charge_rate: Option<u32>,
-    discharge_rate: Option<u32>,
+    charge_rate: Option<i64>,
+    discharge_rate: Option<i64>,
     voltage: Option<u32>,
     remaining_capacity: Option<u32>,
 }
@@ -105,7 +108,96 @@ struct BatteryFullRow {
 #[serde(rename = "BatteryCycleCount")]
 #[serde(rename_all = "PascalCase")]
 struct BatteryCycleRow {
+    instance_name: Option<String>,
+    active: Option<bool>,
     cycle_count: Option<u32>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "PascalCase")]
+struct BatteryIdentityRow {
+    instance_name: Option<String>,
+    active: Option<bool>,
+}
+
+fn single_active_battery(rows: &[BatteryIdentityRow]) -> Option<&str> {
+    let mut active = rows.iter().filter(|row| row.active == Some(true));
+    let first = active.next()?;
+    if active.next().is_some() {
+        return None;
+    }
+    first
+        .instance_name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+}
+
+fn matching_wmi_cycles(rows: &[BatteryCycleRow], instance: &str) -> Option<u32> {
+    let mut matching = rows.iter().filter(|row| {
+        row.active != Some(false)
+            && row
+                .instance_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(instance))
+    });
+    let first = matching.next()?;
+    if matching.next().is_some() {
+        None
+    } else {
+        first.cycle_count
+    }
+}
+
+fn same_battery_instance(wmi_name: &str, device_id: &str) -> bool {
+    if wmi_name.eq_ignore_ascii_case(device_id) {
+        return true;
+    }
+    // ACPI WMI appends a numeric instance suffix (e.g. PnP ...\\1 -> ...\\1_0).
+    // Match the entire PnP id; prefix matching would confuse batteries 1 and 10.
+    wmi_name.rsplit_once('_').is_some_and(|(base, suffix)| {
+        base.eq_ignore_ascii_case(device_id)
+            && !suffix.is_empty()
+            && suffix.bytes().all(|c| c.is_ascii_digit())
+    })
+}
+
+fn matching_device_cycles(rows: &[battery_device::DeviceCycles], instance: &str) -> Option<u32> {
+    let mut matching = rows
+        .iter()
+        .filter(|row| same_battery_instance(instance, &row.instance_id));
+    let first = matching.next()?;
+    if matching.next().is_some() {
+        None
+    } else {
+        first.cycle_count
+    }
+}
+
+fn single_ddv_cycles(reports: &[(u32, Option<u32>)]) -> Option<u32> {
+    // DDV serial zero denotes an absent battery index. Checking serials makes
+    // a successful zero cycle report distinguishable from an empty slot.
+    let mut present = reports
+        .iter()
+        .filter(|(serial, _)| (1..0xFFFF).contains(serial));
+    let &(serial, cycles) = present.next()?;
+    // Some single-battery Dell firmwares ignore the index; allow identical
+    // reports, but never guess which of two distinct DDV batteries is active.
+    if present.any(|report| *report != (serial, cycles)) {
+        return None;
+    }
+    cycles.filter(|value| *value < 0xFFFF)
+}
+
+fn resolve_cycle_count(wmi: Option<u32>, ddv: Option<u32>, device: Option<u32>) -> Option<u32> {
+    // Windows exposes zero both for a new battery and for an unsupported cycle
+    // counter. A Windows zero alone cannot establish a real zero cycle count.
+    let wmi = wmi.and_then(battery_device::reported_cycle_count);
+    let device = device.and_then(battery_device::reported_cycle_count);
+    // DDV's cycle method returns an SBS u16. Preserve an explicit zero, but
+    // reject malformed/error outputs before narrowing; masking could turn an
+    // error such as 0xfffffffe into a plausible 65534 cycles.
+    let ddv = ddv.filter(|value| *value < 0xFFFF);
+    wmi.or(ddv.filter(|value| *value > 0)).or(device).or(ddv)
 }
 
 #[derive(Deserialize, Debug)]
@@ -142,8 +234,12 @@ struct DdvInstance {
 }
 
 fn ddv_u32(con: &WMIConnection, path: &str, method: &str) -> Option<u32> {
+    ddv_u32_at(con, path, method, 1)
+}
+
+fn ddv_u32_at(con: &WMIConnection, path: &str, method: &str, index: u32) -> Option<u32> {
     let out: ArgOut = con
-        .exec_instance_method::<DdvClass, _>(path, method, Arg2 { arg2: 1 })
+        .exec_instance_method::<DdvClass, _>(path, method, Arg2 { arg2: index })
         .ok()?;
     if out.argr == u32::MAX {
         None
@@ -171,6 +267,13 @@ fn valid_temperature(raw: Option<u32>) -> Option<f32> {
     } else {
         None
     }
+}
+
+// BATTERY_UNKNOWN_RATE (0x80000000) is sometimes exposed as a signed value.
+// Neither it nor other negative/unknown DWORD values describe real power.
+fn valid_power_rate(raw: Option<i64>) -> Option<f32> {
+    raw.filter(|value| (1..0x8000_0000).contains(value))
+        .map(|value| value as f32 / 1000.0)
 }
 
 fn signed_16(value: u32) -> i32 {
@@ -262,9 +365,18 @@ impl BatteryReader {
                 }
             }
         }
-        if let Ok(row) = con.get::<BatteryCycleRow>() {
-            info.cycle_count = row.cycle_count.filter(|n| *n != 0xFFFF);
-        }
+        let battery_instances = con
+            .raw_query::<BatteryIdentityRow>("SELECT InstanceName, Active FROM BatteryStatus")
+            .unwrap_or_default();
+        let battery_instance = single_active_battery(&battery_instances);
+        let wmi_cycles = battery_instance.and_then(|instance| {
+            let rows = con
+                .raw_query::<BatteryCycleRow>(
+                    "SELECT InstanceName, Active, CycleCount FROM BatteryCycleCount",
+                )
+                .ok()?;
+            matching_wmi_cycles(&rows, instance)
+        });
 
         // DDV fills in fields the standard ACPI class may not expose.
         let design_mah = ddv_path
@@ -291,13 +403,31 @@ impl BatteryReader {
                 }
             }
         }
-        if info.cycle_count.is_none() {
-            info.cycle_count = ddv_path
-                .as_deref()
-                .and_then(|path| ddv_u32(con, path, "BatteryCycleCount"))
-                .map(|v| v & 0xFFFF)
-                .filter(|v| *v != 0xFFFF);
-        }
+        // DDV indexes 1..=3 are separate battery slots. Only use DDV with one
+        // active ACPI battery and one unambiguous, present DDV battery. A WMI
+        // zero must not prevent this query, and an empty DDV slot is not a real
+        // zero cycle report. See docs.kernel.org/wmi/devices/dell-wmi-ddv.html.
+        let ddv_cycles = battery_instance.and_then(|_| {
+            let path = ddv_path.as_deref()?;
+            let reports: Vec<_> = (1..=3)
+                .filter_map(|index| {
+                    let serial = ddv_u32_at(con, path, "BatterySerialNumber", index)?;
+                    if !(1..0xFFFF).contains(&serial) {
+                        return None;
+                    }
+                    Some((serial, ddv_u32_at(con, path, "BatteryCycleCount", index)))
+                })
+                .collect();
+            single_ddv_cycles(&reports)
+        });
+        let preferred_cycles = resolve_cycle_count(wmi_cycles, ddv_cycles, None);
+        let device_cycles = if preferred_cycles.unwrap_or(0) == 0 {
+            battery_instance
+                .and_then(|instance| matching_device_cycles(&battery_device::query(), instance))
+        } else {
+            None
+        };
+        info.cycle_count = resolve_cycle_count(wmi_cycles, ddv_cycles, device_cycles);
         if info.chemistry.is_none() {
             info.chemistry = ddv_path
                 .as_deref()
@@ -366,12 +496,8 @@ impl BatteryReader {
         snapshot.ac_online = ac_online;
 
         if let Some(row) = &std {
-            if let Some(rate) = row.charge_rate.filter(|v| *v > 0) {
-                snapshot.charge_power_w = Some(rate as f32 / 1000.0);
-            }
-            if let Some(rate) = row.discharge_rate.filter(|v| *v > 0) {
-                snapshot.discharge_power_w = Some(rate as f32 / 1000.0);
-            }
+            snapshot.charge_power_w = valid_power_rate(row.charge_rate);
+            snapshot.discharge_power_w = valid_power_rate(row.discharge_rate);
             if let Some(voltage) = row.voltage.filter(|v| (5000..=25000).contains(v)) {
                 snapshot.voltage_v = Some(voltage as f32 / 1000.0);
             }
@@ -526,7 +652,166 @@ pub fn connect() -> WMIResult<WMIConnection> {
 
 #[cfg(test)]
 mod tests {
-    use super::RuntimeEstimator;
+    use super::{
+        BatteryCycleRow, BatteryIdentityRow, RuntimeEstimator, battery_device,
+        matching_device_cycles, matching_wmi_cycles, resolve_cycle_count, same_battery_instance,
+        single_active_battery, single_ddv_cycles,
+    };
+
+    #[test]
+    fn unknown_power_rate_does_not_destroy_ac_status_or_become_watts() {
+        let row: super::BatteryStatusRow = serde_json::from_str(
+            r#"{
+            "PowerOnline":true, "Charging":false, "Discharging":false,
+            "ChargeRate":0, "DischargeRate":-2147483648
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(row.power_online, Some(true));
+        assert_eq!(super::valid_power_rate(row.discharge_rate), None);
+        for sentinel in [0, -2147483648, 0x8000_0000, 0xFFFF_FFFF] {
+            assert_eq!(super::valid_power_rate(Some(sentinel)), None);
+        }
+        assert_eq!(super::valid_power_rate(Some(18600)), Some(18.6));
+    }
+
+    #[test]
+    fn ddv_zero_requires_a_present_unambiguous_battery() {
+        assert_eq!(single_ddv_cycles(&[]), None);
+        assert_eq!(single_ddv_cycles(&[(0, Some(0))]), None);
+        assert_eq!(single_ddv_cycles(&[(0xFFFF, Some(0))]), None);
+        assert_eq!(single_ddv_cycles(&[(u32::MAX, Some(0))]), None);
+        assert_eq!(single_ddv_cycles(&[(123, Some(0)), (0, Some(0))]), Some(0));
+        assert_eq!(single_ddv_cycles(&[(123, Some(0)); 3]), Some(0));
+        assert_eq!(single_ddv_cycles(&[(123, Some(12)), (456, Some(12))]), None);
+        assert_eq!(single_ddv_cycles(&[(123, Some(12)), (123, Some(13))]), None);
+        assert_eq!(single_ddv_cycles(&[(123, Some(u32::MAX))]), None);
+        assert_eq!(single_ddv_cycles(&[(123, None)]), None);
+    }
+
+    #[test]
+    fn standard_zero_does_not_block_ddv_cycles() {
+        assert_eq!(resolve_cycle_count(Some(0), Some(137), None), Some(137));
+        assert_eq!(resolve_cycle_count(Some(0), Some(0), None), Some(0));
+    }
+
+    #[test]
+    fn standard_zero_without_a_reported_counter_is_unknown() {
+        assert_eq!(resolve_cycle_count(Some(0), None, Some(0)), None);
+        assert_eq!(resolve_cycle_count(None, None, None), None);
+    }
+
+    #[test]
+    fn rejects_sentinels_and_malformed_ddv_before_narrowing() {
+        for raw in [0xFFFF, u32::MAX, 0xFFFF_FFFE, 0x1_0000, 0x1_0001] {
+            assert_eq!(resolve_cycle_count(Some(0), Some(raw), None), None);
+        }
+        for raw in [0xFFFF, u32::MAX] {
+            assert_eq!(resolve_cycle_count(Some(raw), None, Some(raw)), None);
+        }
+    }
+
+    #[test]
+    fn uses_positive_native_fallback_and_preserves_valid_source_priority() {
+        assert_eq!(resolve_cycle_count(Some(0), None, Some(245)), Some(245));
+        assert_eq!(resolve_cycle_count(Some(0), Some(0), Some(245)), Some(245));
+        assert_eq!(
+            resolve_cycle_count(Some(123), Some(124), Some(125)),
+            Some(123)
+        );
+        assert_eq!(
+            resolve_cycle_count(Some(0), Some(124), Some(125)),
+            Some(124)
+        );
+        assert_eq!(resolve_cycle_count(None, Some(0), Some(0)), Some(0));
+    }
+
+    #[test]
+    fn matches_the_whole_pnp_instance_and_only_numeric_wmi_suffixes() {
+        assert!(same_battery_instance(
+            "ACPI\\PNP0C0A\\1_0",
+            "acpi\\pnp0c0a\\1"
+        ));
+        assert!(same_battery_instance(
+            "ACPI\\PNP0C0A\\1",
+            "ACPI\\PNP0C0A\\1"
+        ));
+        assert!(!same_battery_instance(
+            "ACPI\\PNP0C0A\\10_0",
+            "ACPI\\PNP0C0A\\1"
+        ));
+        assert!(!same_battery_instance(
+            "ACPI\\PNP0C0A\\1_",
+            "ACPI\\PNP0C0A\\1"
+        ));
+        assert!(!same_battery_instance(
+            "ACPI\\PNP0C0A\\1_old",
+            "ACPI\\PNP0C0A\\1"
+        ));
+    }
+
+    #[test]
+    fn ignores_inactive_and_ambiguous_batteries() {
+        let mut rows = vec![
+            BatteryIdentityRow {
+                instance_name: Some("battery-1".into()),
+                active: Some(true),
+            },
+            BatteryIdentityRow {
+                instance_name: Some("battery-2".into()),
+                active: Some(false),
+            },
+        ];
+        assert_eq!(single_active_battery(&rows), Some("battery-1"));
+        rows[1].active = Some(true);
+        assert_eq!(single_active_battery(&rows), None);
+        rows[0].active = Some(false);
+        rows[1].active = Some(false);
+        assert_eq!(single_active_battery(&rows), None);
+    }
+
+    #[test]
+    fn selects_wmi_count_for_the_active_battery_not_the_first_row() {
+        let mut rows = vec![
+            BatteryCycleRow {
+                instance_name: Some("other".into()),
+                active: Some(true),
+                cycle_count: Some(9),
+            },
+            BatteryCycleRow {
+                instance_name: Some("selected".into()),
+                active: Some(true),
+                cycle_count: Some(42),
+            },
+        ];
+        assert_eq!(matching_wmi_cycles(&rows, "SELECTED"), Some(42));
+        rows[1].active = Some(false);
+        assert_eq!(matching_wmi_cycles(&rows, "selected"), None);
+        rows[1].instance_name = Some("other".into());
+        rows[1].active = Some(true);
+        assert_eq!(matching_wmi_cycles(&rows, "other"), None);
+    }
+
+    #[test]
+    fn never_uses_another_or_ambiguous_devices_cycle_count() {
+        let mut rows = vec![
+            battery_device::DeviceCycles {
+                instance_id: "ACPI\\PNP0C0A\\2".into(),
+                cycle_count: Some(99),
+            },
+            battery_device::DeviceCycles {
+                instance_id: "ACPI\\PNP0C0A\\1".into(),
+                cycle_count: Some(42),
+            },
+        ];
+        assert_eq!(
+            matching_device_cycles(&rows, "ACPI\\PNP0C0A\\1_0"),
+            Some(42)
+        );
+        assert_eq!(matching_device_cycles(&rows, "ACPI\\PNP0C0A\\3_0"), None);
+        rows[0].instance_id = "ACPI\\PNP0C0A\\1".into();
+        assert_eq!(matching_device_cycles(&rows, "ACPI\\PNP0C0A\\1_0"), None);
+    }
 
     #[test]
     fn estimates_runtime_from_remaining_energy_and_power() {

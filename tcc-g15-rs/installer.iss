@@ -2,7 +2,7 @@
 ; Build with: ISCC.exe /Q installer.iss
 
 #define MyAppName "TCC G15 Rust"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #define MyAppPublisher "tcc-g15-rs contributors"
 #define MyAppURL "https://github.com/mingzun09/tcc-g15"
 #define MyAppExeName "tcc-g15-rs.exe"
@@ -23,7 +23,7 @@ LicenseFile=LICENSE
 OutputDir=..\release
 OutputBaseFilename=tcc-g15-rs-{#MyAppVersion}-setup
 SetupIconFile=icons\gaugeIcon.ico
-UninstallDisplayIcon={app}\gaugeIcon.ico
+UninstallDisplayIcon={app}\{#MyAppExeName},0
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -33,9 +33,9 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
 RestartApplications=no
-VersionInfoVersion=0.1.0.0
+VersionInfoVersion={#MyAppVersion}.0
 VersionInfoProductName={#MyAppName}
-VersionInfoProductVersion=0.1.0.0
+VersionInfoProductVersion={#MyAppVersion}.0
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -53,9 +53,9 @@ Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "docs\screenshot.png"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\gaugeIcon.ico"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; IconIndex: 0; AppUserModelID: "TCC.G15.Rust"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\gaugeIcon.ico"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; IconIndex: 0; Tasks: desktopicon; AppUserModelID: "TCC.G15.Rust"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--enable-autostart"; Flags: runhidden; Tasks: autostart; StatusMsg: "正在配置开机自启动 / Configuring autostart..."

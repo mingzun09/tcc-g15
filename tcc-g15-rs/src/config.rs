@@ -7,6 +7,7 @@ use crate::awcc::ThermalMode;
 use crate::i18n::Language;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub language: Language,
     pub mode: ThermalMode,
@@ -16,6 +17,7 @@ pub struct Config {
     pub cpu_limit: u8,
     pub gpu_limit: u8,
     pub minimize_to_tray: bool,
+    pub taskbar_monitor: bool,
 }
 
 impl Default for Config {
@@ -29,6 +31,7 @@ impl Default for Config {
             cpu_limit: 95,
             gpu_limit: 85,
             minimize_to_tray: true,
+            taskbar_monitor: true,
         }
     }
 }
@@ -63,5 +66,26 @@ impl Config {
         if let Ok(text) = serde_json::to_string_pretty(self) {
             let _ = fs::write(path, text);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_previous_config_without_resetting_user_preferences() {
+        let config: Config = serde_json::from_str(
+            r#"{
+            "language":"Chinese", "mode":"Custom", "cpu_speed":77,
+            "gpu_speed":66, "failsafe":false, "cpu_limit":92,
+            "gpu_limit":83, "minimize_to_tray":false
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(config.cpu_speed, 77);
+        assert_eq!(config.mode, ThermalMode::Custom);
+        assert!(!config.minimize_to_tray);
+        assert!(config.taskbar_monitor);
     }
 }

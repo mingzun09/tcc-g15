@@ -11,6 +11,7 @@ use crate::battery::{BatterySnapshot, BatteryStatus};
 use crate::config::Config;
 use crate::gkey::GKeyListener;
 use crate::i18n::{I18n, Language};
+use crate::{monitor, system, toast};
 
 const BG: Color32 = Color32::from_rgb(22, 24, 28);
 const CARD: Color32 = Color32::from_rgb(31, 34, 40);
@@ -25,6 +26,7 @@ const BLUE: Color32 = Color32::from_rgb(48, 128, 190);
 struct TrayState {
     tray: tray_icon::TrayIcon,
     show_id: tray_icon::menu::MenuId,
+    monitor_item: tray_icon::menu::CheckMenuItem,
     quit_id: tray_icon::menu::MenuId,
 }
 
@@ -43,6 +45,8 @@ pub struct App {
     failsafe_last_high: Option<Instant>,
     failsafe_prev_mode: Option<ThermalMode>,
     tray: Option<TrayState>,
+    monitor: monitor::Monitor,
+    window_icon: Option<crate::window_icon::WindowIcon>,
     last_tray_update: Instant,
     quitting: bool,
     autostart_enabled: bool,
@@ -52,10 +56,20 @@ pub struct App {
     gkey_prev_mode: Option<ThermalMode>,
     last_window_title: String,
     base_window_width: Option<f32>,
+    system_scale: f32,
+    last_scale_check: Instant,
+    started_at: Instant,
+    toast_error: Option<String>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, config: Config, start_minimized: bool) -> Self {
+        let system_scale = system::text_scale();
+        let demo = std::env::var_os("TCC_G15_DEMO").is_some();
+        cc.egui_ctx.set_zoom_factor(system_scale);
+        if !demo {
+            toast::init();
+        }
         install_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
 
@@ -70,7 +84,6 @@ impl App {
 
         let (command_tx, command_rx) = std::sync::mpsc::channel();
         let (state_tx, state_rx) = std::sync::mpsc::channel();
-        let demo = std::env::var_os("TCC_G15_DEMO").is_some();
         let i18n = I18n::new(config.language);
         let mode = config.mode;
         let fan_cpu = config.cpu_speed;
@@ -103,6 +116,10 @@ impl App {
             failsafe_last_high: None,
             failsafe_prev_mode: None,
             tray: None,
+            monitor: monitor::Monitor::default(),
+            window_icon: crate::window_icon::WindowIcon::new(cc)
+                .map_err(|error| eprintln!("{error}"))
+                .ok(),
             last_tray_update: Instant::now() - Duration::from_secs(10),
             quitting: false,
             autostart_enabled: autostart::is_enabled(),
@@ -112,9 +129,15 @@ impl App {
             gkey_prev_mode: None,
             last_window_title: String::new(),
             base_window_width: None,
+            system_scale,
+            last_scale_check: Instant::now(),
+            started_at: Instant::now(),
+            toast_error: None,
         };
 
-        app.tray = create_tray(&app.i18n);
+        app.tray = create_tray(&app.i18n, app.config.taskbar_monitor);
+        cc.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
         if start_minimized {
             if app.tray.is_some() {
                 cc.egui_ctx
@@ -167,6 +190,16 @@ impl App {
         }
         self.failsafe_prev_mode = None;
         self.failsafe_high_since = None;
+
+        let body = format!(
+            "{} {}",
+            self.i18n.tr("Switched to", "已切换到"),
+            self.mode_text(mode)
+        );
+        match toast::show("TCC G15", &body) {
+            Ok(()) => self.toast_error = None,
+            Err(error) => self.toast_error = Some(error),
+        }
     }
 
     fn send_fans(&mut self) {
@@ -180,14 +213,30 @@ impl App {
     }
 
     fn update_zoom(&mut self, ctx: &egui::Context) {
+        if self.last_scale_check.elapsed() > Duration::from_secs(2) {
+            self.last_scale_check = Instant::now();
+            let scale = system::text_scale();
+            if (scale - self.system_scale).abs() > 0.01 {
+                self.system_scale = scale;
+                self.base_window_width = None;
+                self.started_at = Instant::now();
+                ctx.set_zoom_factor(scale);
+            }
+        }
         let inner = ctx.viewport_rect();
         let zoom = ctx.zoom_factor();
         let base_width = inner.width() * zoom;
-        let reference = *self.base_window_width.get_or_insert(base_width);
+        if self.base_window_width.is_none() {
+            if self.started_at.elapsed() < Duration::from_millis(1200) {
+                return;
+            }
+            self.base_window_width = Some(base_width);
+        }
+        let reference = self.base_window_width.unwrap_or(base_width);
         if reference <= 0.0 {
             return;
         }
-        let desired = (base_width / reference).clamp(0.9, 1.6);
+        let desired = (self.system_scale * (base_width / reference)).clamp(0.9, 2.25);
         if (desired - zoom).abs() > 0.01 {
             ctx.set_zoom_factor(desired);
         }
@@ -227,7 +276,7 @@ impl App {
             if let Some(temp) = battery.temperature_c {
                 title.push_str(&format!("  |  {temp:.1}°C"));
             }
-            if battery.status == BatteryStatus::Discharging {
+            if !battery.ac_online && battery.status == BatteryStatus::Discharging {
                 if let Some(power) = battery.discharge_power_w {
                     title.push_str(&format!("  {power:.1}W"));
                 }
@@ -244,9 +293,6 @@ impl App {
         if let Some(tray) = &self.tray {
             if self.last_tray_update.elapsed() > Duration::from_secs(1) {
                 self.last_tray_update = Instant::now();
-                if let Some(icon) = render_tray_icon(&self.state) {
-                    let _ = tray.tray.set_icon(Some(icon));
-                }
                 let _ = tray.tray.set_tooltip(Some(self.tooltip_text()));
             }
         }
@@ -300,13 +346,16 @@ impl App {
     fn tooltip_text(&self) -> String {
         let battery = &self.state.battery;
         let mut parts = vec![
+            self.i18n
+                .tr("Dell G15 Thermal Control", "Dell G15 散热控制")
+                .to_string(),
             format!(
-                "CPU {}°C {}RPM",
+                "CPU  {}°C  {} RPM",
                 fmt_optional(self.state.cpu_temp.map(|v| v.to_string())),
                 fmt_optional(self.state.cpu_rpm.map(|v| v.to_string())),
             ),
             format!(
-                "GPU {}°C {}RPM",
+                "GPU  {}°C  {} RPM",
                 fmt_optional(self.state.gpu_temp.map(|v| v.to_string())),
                 fmt_optional(self.state.gpu_rpm.map(|v| v.to_string())),
             ),
@@ -321,29 +370,38 @@ impl App {
                 Some(temp) => format!("{temp:.1}°C"),
                 None => "--°C".to_string(),
             });
-            if battery.status == BatteryStatus::Discharging {
+            if !battery.ac_online && battery.status == BatteryStatus::Discharging {
                 if let Some(power) = battery.discharge_power_w {
                     values.push(format!("{power:.1}W {}", self.i18n.tr("discharge", "放电")));
                 }
+                parts.push(format!(
+                    "{}  {}",
+                    self.i18n.tr("Battery", "电池"),
+                    values.join("  ")
+                ));
                 if let Some(hours) = self.state.runtime_hours {
-                    values.push(format_runtime(hours, self.i18n.language));
+                    parts.push(format!(
+                        "{}  {}",
+                        self.i18n.tr("Remaining", "续航"),
+                        format_runtime(hours, self.i18n.language)
+                    ));
                 }
             } else {
                 values.push(self.status_text(battery.status).to_string());
+                parts.push(format!(
+                    "{}  {}",
+                    self.i18n.tr("Battery", "电池"),
+                    values.join("  ")
+                ));
             }
-            parts.push(format!(
-                "{} {}",
-                self.i18n.tr("Battery", "电池"),
-                values.join(" ")
-            ));
         }
 
         parts.push(format!(
-            "{} {}",
+            "{}  {}",
             self.i18n.tr("Mode", "模式"),
             self.mode_text(self.mode)
         ));
-        parts.join("  |  ")
+        parts.join("\n")
     }
 
     fn status_text(&self, status: BatteryStatus) -> &'static str {
@@ -374,80 +432,87 @@ impl App {
         index: usize,
     ) {
         let temp_color = temperature_color(temp.map(|v| v as f32));
-        ui.label(
-            RichText::new(truncate_chars(model, 44))
-                .size(12.0)
-                .color(MUTED),
-        );
-        let bar_width = (ui.available_width() - 58.0).max(70.0);
-        ui.horizontal(|ui| {
-            let ratio = temp
-                .map(|v| (v as f32 / 110.0).clamp(0.0, 1.0))
-                .unwrap_or(0.0);
-            ui.add_sized(
-                [bar_width, 15.0],
-                egui::ProgressBar::new(ratio).fill(temp_color).text(""),
-            );
-            ui.label(
-                RichText::new(
-                    temp.map(|v| format!("{v} °C"))
-                        .unwrap_or_else(|| "--".into()),
-                )
-                .size(16.0)
-                .strong()
-                .color(temp_color),
-            );
-        });
-        ui.horizontal(|ui| {
-            let ratio = rpm
-                .map(|v| (v as f32 / 5500.0).clamp(0.0, 1.0))
-                .unwrap_or(0.0);
-            ui.add_sized(
-                [bar_width, 15.0],
-                egui::ProgressBar::new(ratio).fill(BLUE).text(""),
-            );
-            ui.label(
-                RichText::new(
-                    rpm.map(|v| format!("{v} RPM"))
-                        .unwrap_or_else(|| "--".into()),
-                )
-                .size(12.5)
-                .color(TEXT),
-            );
-        });
-        let enabled = self.mode == ThermalMode::Custom;
-        let slider_width = (ui.available_width() - 84.0).max(60.0);
-        let mut value = if index == 0 {
-            self.fan_cpu
-        } else {
-            self.fan_gpu
-        };
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(self.i18n.tr("Fan", "风扇"))
-                    .size(10.5)
-                    .color(MUTED),
-            );
-            let response = ui
-                .add_enabled_ui(enabled, |ui| {
+        egui::Frame::NONE
+            .fill(CARD)
+            .corner_radius(8)
+            .inner_margin(8)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(truncate_chars(model, 44))
+                        .size(12.0)
+                        .color(MUTED),
+                );
+                let bar_width = (ui.available_width() - 58.0).max(70.0);
+                ui.horizontal(|ui| {
+                    let ratio = temp
+                        .map(|v| (v as f32 / 110.0).clamp(0.0, 1.0))
+                        .unwrap_or(0.0);
                     ui.add_sized(
-                        [slider_width, 16.0],
-                        egui::Slider::new(&mut value, 0..=120)
-                            .show_value(false)
-                            .trailing_fill(true),
-                    )
-                })
-                .inner;
-            if response.changed() && enabled {
-                if index == 0 {
-                    self.fan_cpu = value;
+                        [bar_width, 15.0],
+                        egui::ProgressBar::new(ratio).fill(temp_color).text(""),
+                    );
+                    ui.label(
+                        RichText::new(
+                            temp.map(|v| format!("{v} °C"))
+                                .unwrap_or_else(|| "--".into()),
+                        )
+                        .size(16.0)
+                        .strong()
+                        .color(temp_color),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    let ratio = rpm
+                        .map(|v| (v as f32 / 5500.0).clamp(0.0, 1.0))
+                        .unwrap_or(0.0);
+                    ui.add_sized(
+                        [bar_width, 15.0],
+                        egui::ProgressBar::new(ratio).fill(BLUE).text(""),
+                    );
+                    ui.label(
+                        RichText::new(
+                            rpm.map(|v| format!("{v} RPM"))
+                                .unwrap_or_else(|| "--".into()),
+                        )
+                        .size(12.5)
+                        .color(TEXT),
+                    );
+                });
+                let enabled = self.mode == ThermalMode::Custom;
+                let slider_width = (ui.available_width() - 84.0).max(60.0);
+                let mut value = if index == 0 {
+                    self.fan_cpu
                 } else {
-                    self.fan_gpu = value;
-                }
-                self.fan_send_at = Some(Instant::now());
-            }
-            ui.label(RichText::new(format!("{value}%")).size(10.5).color(MUTED));
-        });
+                    self.fan_gpu
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(self.i18n.tr("Fan", "风扇"))
+                            .size(10.5)
+                            .color(MUTED),
+                    );
+                    let response = ui
+                        .add_enabled_ui(enabled, |ui| {
+                            ui.add_sized(
+                                [slider_width, 16.0],
+                                egui::Slider::new(&mut value, 0..=120)
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            )
+                        })
+                        .inner;
+                    if response.changed() && enabled {
+                        if index == 0 {
+                            self.fan_cpu = value;
+                        } else {
+                            self.fan_gpu = value;
+                        }
+                        self.fan_send_at = Some(Instant::now());
+                    }
+                    ui.label(RichText::new(format!("{value}%")).size(10.5).color(MUTED));
+                });
+            });
     }
 
     fn draw_mode_row(&mut self, ui: &mut egui::Ui) {
@@ -562,7 +627,7 @@ impl App {
                             .strong()
                             .color(battery_color(battery)),
                         );
-                        let dot = if battery.status == BatteryStatus::Discharging {
+                        let dot = if !battery.ac_online && battery.status == BatteryStatus::Discharging {
                             YELLOW
                         } else {
                             GREEN
@@ -628,7 +693,7 @@ impl App {
                 });
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    let (text, color) = if battery.status == BatteryStatus::Discharging {
+                    let (text, color) = if !battery.ac_online && battery.status == BatteryStatus::Discharging {
                         match self.state.runtime_hours {
                             Some(hours) => (
                                 format!(
@@ -674,9 +739,11 @@ impl App {
                 if let Some(full) = battery.full_wh {
                     details.push(format!("{} {full:.1} Wh", self.i18n.tr("Full", "满电")));
                 }
-                if let Some(cycles) = battery.cycle_count {
-                    details.push(format!("{cycles} {}", self.i18n.tr("cycles", "次循环")));
-                }
+                let cycle_text = match battery.cycle_count {
+                    Some(cycles) => format!("{} {cycles}", self.i18n.tr("Cycles", "循环次数")),
+                    None => self.i18n.tr("Cycles: not reported", "循环次数：未提供").to_owned(),
+                };
+                details.push(cycle_text);
                 if let Some(chemistry) = &battery.chemistry {
                     details.push(chemistry.clone());
                 }
@@ -687,7 +754,11 @@ impl App {
                     details.push(format!("{voltage:.2} V"));
                 }
                 if !details.is_empty() {
-                    ui.label(RichText::new(details.join("  ·  ")).size(10.0).color(MUTED));
+                    ui.label(RichText::new(details.join("  ·  ")).size(10.0).color(MUTED))
+                        .on_hover_text(self.i18n.tr(
+                            "A cycle is accumulated full-capacity discharge, not a plug/unplug event. Not reported means the firmware/driver does not expose a trustworthy count.",
+                            "循环次数按累计等效满容量放电计算，不按插拔次数计数。“未提供”表示固件或驱动没有提供可信的次数。",
+                        ));
                 }
             });
     }
@@ -733,6 +804,18 @@ impl App {
                 self.config.save();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut enabled = self.config.taskbar_monitor;
+                if ui
+                    .checkbox(&mut enabled, self.i18n.tr("Monitor", "监控条"))
+                    .changed()
+                {
+                    self.config.taskbar_monitor = enabled;
+                    self.config.save();
+                    self.monitor.dock();
+                    if let Some(tray) = &self.tray {
+                        tray.monitor_item.set_checked(enabled);
+                    }
+                }
                 if ui
                     .add(egui::Button::new(
                         RichText::new(self.i18n.tr("Quit", "退出")).size(10.5),
@@ -769,6 +852,9 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(icon) = &mut self.window_icon {
+            let _ = icon.ensure_applied();
+        }
         self.update_zoom(ctx);
         self.process_gkey();
         self.process_state();
@@ -786,6 +872,24 @@ impl eframe::App for App {
             self.fan_send_at = None;
         }
         process_tray_events(self, ctx);
+        while let Some(action) = self.monitor.action() {
+            match action {
+                monitor::Action::Open => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                monitor::Action::Hide => {
+                    self.config.taskbar_monitor = false;
+                    self.config.save();
+                    if let Some(tray) = &self.tray {
+                        tray.monitor_item.set_checked(false);
+                    }
+                }
+                monitor::Action::Dock => self.monitor.dock(),
+            }
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
         if ctx.input(|i| i.viewport().close_requested())
             && self.config.minimize_to_tray
             && self.tray.is_some()
@@ -798,6 +902,14 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.config.taskbar_monitor {
+            self.monitor.show(
+                ui.ctx(),
+                &self.state,
+                I18n::new(self.i18n.language),
+                self.system_scale,
+            );
+        }
         // eframe gives the root Ui no background; paint the whole viewport so
         // resizing the window never leaves a black strip below the content.
         ui.painter().rect_filled(ui.ctx().viewport_rect(), 0.0, BG);
@@ -819,6 +931,10 @@ impl eframe::App for App {
                     if let Some(error) = &self.gkey_error {
                         ui.label(RichText::new(error).size(10.0).color(RED));
                     }
+                    if let Some(error) = &self.toast_error {
+                        ui.label(RichText::new("Toast !").size(9.0).color(YELLOW))
+                            .on_hover_text(error);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let mut language = self.i18n.language;
                         egui::ComboBox::from_id_salt("language")
@@ -832,7 +948,7 @@ impl eframe::App for App {
                             self.i18n = I18n::new(language);
                             self.config.language = language;
                             self.config.save();
-                            self.tray = create_tray(&self.i18n);
+                            self.tray = create_tray(&self.i18n, self.config.taskbar_monitor);
                         }
                         let (color, text) = if self.state.error.is_some() {
                             (RED, self.i18n.tr("Error", "连接失败"))
@@ -1014,100 +1130,22 @@ fn format_runtime(hours: f64, language: Language) -> String {
     }
 }
 
-fn render_tray_icon(state: &SystemState) -> Option<tray_icon::Icon> {
-    const SIZE: usize = 48;
-    let mut pixels = vec![0u8; SIZE * SIZE * 4];
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.copy_from_slice(&[20, 22, 26, 255]);
-    }
-    for x in 0..SIZE {
-        set_pixel(&mut pixels, x, 0, [70, 74, 84, 255]);
-        set_pixel(&mut pixels, x, SIZE - 1, [70, 74, 84, 255]);
-    }
-    for y in 0..SIZE {
-        set_pixel(&mut pixels, 0, y, [70, 74, 84, 255]);
-        set_pixel(&mut pixels, SIZE - 1, y, [70, 74, 84, 255]);
-    }
-    for x in 1..SIZE - 1 {
-        set_pixel(&mut pixels, x, 23, [55, 59, 68, 255]);
-    }
-
-    draw_temp_row(&mut pixels, state.cpu_temp, 3, temp_color(state.cpu_temp));
-    draw_temp_row(&mut pixels, state.gpu_temp, 26, temp_color(state.gpu_temp));
-
-    tray_icon::Icon::from_rgba(pixels, SIZE as u32, SIZE as u32).ok()
-}
-
-fn draw_temp_row(pixels: &mut [u8], temp: Option<i32>, y: usize, color: [u8; 4]) {
-    const SIZE: usize = 48;
-    let text = temp
-        .map(|value| value.clamp(-99, 999).to_string())
-        .unwrap_or_else(|| "--".to_string());
-    let scale = 4usize;
-    let glyph_width = 3 * scale;
-    let gap = 2usize;
-    let total = text.len() * glyph_width + text.len().saturating_sub(1) * gap;
-    let mut x = (SIZE.saturating_sub(total)) / 2;
-    for ch in text.chars() {
-        draw_glyph(pixels, ch, x, y, scale, color);
-        x += glyph_width + gap;
-    }
-}
-
-fn draw_glyph(pixels: &mut [u8], ch: char, x: usize, y: usize, scale: usize, color: [u8; 4]) {
-    let pattern = match ch {
-        '0' => ["111", "101", "101", "101", "111"],
-        '1' => ["010", "110", "010", "010", "111"],
-        '2' => ["111", "001", "111", "100", "111"],
-        '3' => ["111", "001", "111", "001", "111"],
-        '4' => ["101", "101", "111", "001", "001"],
-        '5' => ["111", "100", "111", "001", "111"],
-        '6' => ["111", "100", "111", "101", "111"],
-        '7' => ["111", "001", "010", "010", "010"],
-        '8' => ["111", "101", "111", "101", "111"],
-        '9' => ["111", "101", "111", "001", "111"],
-        '-' => ["000", "000", "111", "000", "000"],
-        _ => ["000", "000", "000", "000", "000"],
-    };
-    for (row, bits) in pattern.iter().enumerate() {
-        for (column, bit) in bits.chars().enumerate() {
-            if bit == '1' {
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        set_pixel(pixels, x + column * scale + dx, y + row * scale + dy, color);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn set_pixel(pixels: &mut [u8], x: usize, y: usize, color: [u8; 4]) {
-    const SIZE: usize = 48;
-    if x >= SIZE || y >= SIZE {
-        return;
-    }
-    let offset = (y * SIZE + x) * 4;
-    pixels[offset..offset + 4].copy_from_slice(&color);
-}
-
-fn temp_color(temp: Option<i32>) -> [u8; 4] {
-    match temp {
-        Some(value) if value >= 85 => [244, 67, 54, 255],
-        Some(value) if value >= 72 => [241, 194, 50, 255],
-        _ => [52, 168, 83, 255],
-    }
-}
-
-fn create_tray(i18n: &I18n) -> Option<TrayState> {
+fn create_tray(i18n: &I18n, monitor_enabled: bool) -> Option<TrayState> {
     let image = image::load_from_memory(include_bytes!("../icons/gaugeIcon.png")).ok()?;
+    let image = image.resize_exact(32, 32, image::imageops::FilterType::Lanczos3);
     let (width, height) = image.dimensions();
     let icon = tray_icon::Icon::from_rgba(image.to_rgba8().into_raw(), width, height).ok()?;
     let show_item = tray_icon::menu::MenuItem::new(i18n.tr("Show", "显示主界面"), true, None);
+    let monitor_item = tray_icon::menu::CheckMenuItem::new(
+        i18n.tr("Horizontal monitor", "横向监控条"),
+        true,
+        monitor_enabled,
+        None,
+    );
     let quit_item = tray_icon::menu::MenuItem::new(i18n.tr("Quit", "退出"), true, None);
     let separator = tray_icon::menu::PredefinedMenuItem::separator();
     let menu = tray_icon::menu::Menu::new();
-    let _ = menu.append_items(&[&show_item, &separator, &quit_item]);
+    let _ = menu.append_items(&[&show_item, &monitor_item, &separator, &quit_item]);
     let tray = tray_icon::TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Dell G15 Thermal Control")
@@ -1117,6 +1155,7 @@ fn create_tray(i18n: &I18n) -> Option<TrayState> {
     Some(TrayState {
         tray,
         show_id: show_item.id().clone(),
+        monitor_item,
         quit_id: quit_item.id().clone(),
     })
 }
@@ -1128,15 +1167,34 @@ fn process_tray_events(app: &mut App, ctx: &egui::Context) {
         };
         if event.id == tray.show_id {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        } else if event.id == *tray.monitor_item.id() {
+            app.config.taskbar_monitor = tray.monitor_item.is_checked();
+            app.config.save();
+            app.monitor.dock();
         } else if event.id == tray.quit_id {
             app.quitting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
+
+    while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+        if let tray_icon::TrayIconEvent::Click {
+            button: tray_icon::MouseButton::Left,
+            button_state: tray_icon::MouseButtonState::Up,
+            ..
+        } = event
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
 }
 
 fn demo_state() -> SystemState {
+    let ac = std::env::var_os("TCC_G15_DEMO_AC").is_some();
     SystemState {
         connected: true,
         cpu_temp: Some(63),
@@ -1146,7 +1204,11 @@ fn demo_state() -> SystemState {
         battery: BatterySnapshot {
             available: true,
             source: "Dell DDV + Windows WMI".to_string(),
-            status: BatteryStatus::Discharging,
+            status: if ac {
+                BatteryStatus::Full
+            } else {
+                BatteryStatus::Discharging
+            },
             percent: Some(42.0),
             charge_power_w: None,
             discharge_power_w: Some(18.6),
@@ -1157,14 +1219,14 @@ fn demo_state() -> SystemState {
             full_wh: Some(89.5),
             remaining_wh: Some(37.6),
             health_percent: Some(100.0),
-            cycle_count: Some(0),
+            cycle_count: None,
             chemistry: Some("Li-Po".to_string()),
             manufacture_date: Some("2026-10-22".to_string()),
             model: Some("DELL 70N2F95".to_string()),
-            ac_online: false,
+            ac_online: ac,
             error: None,
         },
-        runtime_hours: Some(2.02),
+        runtime_hours: (!ac).then_some(2.02),
         mode: Some(ThermalMode::Balanced),
         fan_count: 2,
         cpu_model: Some("12th Gen Intel(R) Core(TM) i5-12500H".to_string()),

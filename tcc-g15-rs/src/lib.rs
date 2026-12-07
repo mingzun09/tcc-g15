@@ -7,3 +7,7 @@ pub mod config;
 pub mod gkey;
 pub mod hardware;
 pub mod i18n;
+pub mod monitor;
+pub mod system;
+pub mod toast;
+pub mod window_icon;
