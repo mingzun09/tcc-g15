@@ -2,7 +2,7 @@
 ; Build with: ISCC.exe /Q installer.iss
 
 #define MyAppName "TCC G15 Rust"
-#define MyAppVersion "0.1.1"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "tcc-g15-rs contributors"
 #define MyAppURL "https://github.com/mingzun09/tcc-g15"
 #define MyAppExeName "tcc-g15-rs.exe"

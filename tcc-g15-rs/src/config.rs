@@ -5,11 +5,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::awcc::ThermalMode;
 use crate::i18n::Language;
+use crate::theme::UiTheme;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub language: Language,
+    pub theme: UiTheme,
     pub mode: ThermalMode,
     pub cpu_speed: u8,
     pub gpu_speed: u8,
@@ -24,6 +26,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             language: Language::detect(),
+            theme: UiTheme::Telemetry,
             mode: ThermalMode::Balanced,
             cpu_speed: 60,
             gpu_speed: 60,
@@ -37,13 +40,21 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn path() -> Option<PathBuf> {
+    pub fn dir() -> Option<PathBuf> {
         let appdata = std::env::var_os("APPDATA")?;
-        Some(
-            PathBuf::from(appdata)
-                .join("tcc-g15-rs")
-                .join("config.json"),
-        )
+        Some(PathBuf::from(appdata).join("tcc-g15-rs"))
+    }
+
+    pub fn path() -> Option<PathBuf> {
+        Some(Self::dir()?.join("config.json"))
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.cpu_speed = self.cpu_speed.min(120);
+        self.gpu_speed = self.gpu_speed.min(120);
+        self.cpu_limit = self.cpu_limit.clamp(50, 100);
+        self.gpu_limit = self.gpu_limit.clamp(50, 95);
+        self
     }
 
     pub fn load() -> Self {
@@ -53,7 +64,9 @@ impl Config {
         let Ok(text) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        serde_json::from_str::<Self>(&text)
+            .unwrap_or_default()
+            .sanitized()
     }
 
     pub fn save(&self) {
@@ -63,8 +76,17 @@ impl Config {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, text);
+        let Ok(text) = serde_json::to_string_pretty(&self.clone().sanitized()) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, &text).is_ok() {
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::write(&path, &text);
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = fs::write(&path, &text);
         }
     }
 }
@@ -87,5 +109,6 @@ mod tests {
         assert_eq!(config.mode, ThermalMode::Custom);
         assert!(!config.minimize_to_tray);
         assert!(config.taskbar_monitor);
+        assert_eq!(config.theme, UiTheme::Telemetry);
     }
 }

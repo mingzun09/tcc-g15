@@ -13,10 +13,11 @@ use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::System::Com::StructuredStorage::{
-    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0, PropVariantClear,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize, IPersistFile,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, REG_DWORD, REG_SZ, RegCloseKey, RegCreateKeyW, RegSetValueExW,
@@ -74,8 +75,17 @@ fn ensure_shortcut() {
         .chain(std::iter::once(0))
         .collect();
     let description = windows::core::HSTRING::from("TCC G15 Rust");
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
         let Ok(link): Result<IShellLinkW, _> =
             CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
         else {
@@ -92,12 +102,13 @@ fn ensure_shortcut() {
         inner.Anonymous = PROPVARIANT_0_0_0 {
             bstrVal: ManuallyDrop::new(BSTR::from(AUMID)),
         };
-        let value = PROPVARIANT {
+        let mut value = PROPVARIANT {
             Anonymous: PROPVARIANT_0 {
                 Anonymous: ManuallyDrop::new(inner),
             },
         };
         let _ = store.SetValue(&PKEY_AppUserModel_ID, &value);
+        let _ = PropVariantClear(&mut value);
         let _ = store.Commit();
         let Ok(persist) = link.cast::<IPersistFile>() else {
             return;

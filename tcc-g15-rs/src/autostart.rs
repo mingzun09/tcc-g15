@@ -5,8 +5,12 @@
 //! task with `HighestAvailable`, which is what we do here as well.
 
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use windows::Win32::Globalization::{CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+
+use crate::config::Config;
 
 const TASK_NAME: &str = "TCC_G15_RS";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -74,7 +78,9 @@ pub fn enable(exe: &Path) -> Result<(), String> {
 "#
     );
 
-    let path = std::env::temp_dir().join("tcc-g15-rs-task.xml");
+    let task_dir: PathBuf = Config::dir().unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&task_dir);
+    let path = task_dir.join(format!("tcc-g15-rs-task-{}.xml", std::process::id()));
     let mut data = vec![0xFF, 0xFE]; // UTF-16 LE BOM, required by schtasks.
     for unit in xml.encode_utf16() {
         data.extend_from_slice(&unit.to_le_bytes());
@@ -90,17 +96,17 @@ pub fn enable(exe: &Path) -> Result<(), String> {
             TASK_NAME,
             "/F",
         ])
-        .output()
-        .map_err(|err| format!("运行 schtasks 失败: {err}"))?;
+        .output();
     let _ = std::fs::remove_file(&path);
+    let output = output.map_err(|err| format!("运行 schtasks 失败: {err}"))?;
 
     if output.status.success() {
         Ok(())
     } else {
         Err(format!(
             "创建开机自启动任务失败: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            decode_console_output(&output.stdout),
+            decode_console_output(&output.stderr)
         ))
     }
 }
@@ -115,10 +121,38 @@ pub fn disable() -> Result<(), String> {
     } else {
         Err(format!(
             "删除开机自启动任务失败: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            decode_console_output(&output.stdout),
+            decode_console_output(&output.stderr)
         ))
     }
+}
+
+fn decode_console_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.trim().to_string();
+    }
+    let needed =
+        unsafe { MultiByteToWideChar(CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None) };
+    if needed > 0 {
+        let mut wide = vec![0u16; needed as usize];
+        let written = unsafe {
+            MultiByteToWideChar(
+                CP_OEMCP,
+                MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+                bytes,
+                Some(&mut wide),
+            )
+        };
+        if written > 0 {
+            return String::from_utf16_lossy(&wide[..written as usize])
+                .trim()
+                .to_string();
+        }
+    }
+    String::from_utf8_lossy(bytes).trim().to_string()
 }
 
 fn xml_escape(value: &str) -> String {

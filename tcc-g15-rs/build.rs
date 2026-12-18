@@ -23,8 +23,7 @@ fn main() {
         .map(|part| env::var(format!("CARGO_PKG_VERSION_{part}")).unwrap())
         .join(",");
     let rc = format!(
-        r#"// ID 1 is the first icon group, so shell icon index 0 selects it.
-1 ICON "tcc-g15.ico"
+        r#"1 ICON "tcc-g15.ico"
 1 VERSIONINFO
  FILEVERSION {number},0
  PRODUCTVERSION {number},0
@@ -72,6 +71,21 @@ END
     let mut command = Command::new(&tool);
     command.current_dir(&out);
     if gnu {
+        if !has_gcc_on_path() {
+            let passthrough = out.join("rc-passthrough.cmd");
+            fs::write(
+                &passthrough,
+                "@echo off\r\nfor %%A in (%*) do if exist \"%%~A\" type \"%%~A\"\r\n",
+            )
+            .expect("write RC passthrough preprocessor");
+            command
+                .arg("--preprocessor")
+                .arg("cmd.exe")
+                .arg("--preprocessor-arg")
+                .arg("/c")
+                .arg("--preprocessor-arg")
+                .arg(&passthrough);
+        }
         command.args(["--input", "tcc-g15.rc", "--output-format=coff", "--output"]);
         command.arg(&resource);
     } else {
@@ -137,6 +151,13 @@ fn resource_tool(gnu: bool, target: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn has_gcc_on_path() -> bool {
+    let Some(paths) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&paths).any(|dir| tool_in(&dir, &["gcc"]).is_some())
 }
 
 fn tool_in(directory: &Path, names: &[&str]) -> Option<PathBuf> {

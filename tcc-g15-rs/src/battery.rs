@@ -75,6 +75,8 @@ struct StaticInfo {
 #[serde(rename = "BatteryStatus")]
 #[serde(rename_all = "PascalCase")]
 struct BatteryStatusRow {
+    instance_name: Option<String>,
+    active: Option<bool>,
     power_online: Option<bool>,
     charging: Option<bool>,
     discharging: Option<bool>,
@@ -87,6 +89,8 @@ struct BatteryStatusRow {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "PascalCase")]
 struct BatteryStaticRow {
+    instance_name: Option<String>,
+    active: Option<bool>,
     designed_capacity: Option<u32>,
     device_name: Option<String>,
 }
@@ -94,6 +98,8 @@ struct BatteryStaticRow {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "PascalCase")]
 struct BatteryChemistryRow {
+    instance_name: Option<String>,
+    active: Option<bool>,
     chemistry: Option<u32>,
 }
 
@@ -101,6 +107,8 @@ struct BatteryChemistryRow {
 #[serde(rename = "BatteryFullChargedCapacity")]
 #[serde(rename_all = "PascalCase")]
 struct BatteryFullRow {
+    instance_name: Option<String>,
+    active: Option<bool>,
     full_charged_capacity: Option<u32>,
 }
 
@@ -204,6 +212,8 @@ fn resolve_cycle_count(wmi: Option<u32>, ddv: Option<u32>, device: Option<u32>) 
 #[serde(rename = "BatteryTemperature")]
 #[serde(rename_all = "PascalCase")]
 struct BatteryTemperatureRow {
+    instance_name: Option<String>,
+    active: Option<bool>,
     temperature: Option<u32>,
 }
 
@@ -233,10 +243,6 @@ struct DdvInstance {
     path: String,
 }
 
-fn ddv_u32(con: &WMIConnection, path: &str, method: &str) -> Option<u32> {
-    ddv_u32_at(con, path, method, 1)
-}
-
 fn ddv_u32_at(con: &WMIConnection, path: &str, method: &str, index: u32) -> Option<u32> {
     let out: ArgOut = con
         .exec_instance_method::<DdvClass, _>(path, method, Arg2 { arg2: index })
@@ -248,12 +254,30 @@ fn ddv_u32_at(con: &WMIConnection, path: &str, method: &str, index: u32) -> Opti
     }
 }
 
-fn ddv_string(con: &WMIConnection, path: &str, method: &str) -> Option<String> {
+fn ddv_string_at(con: &WMIConnection, path: &str, method: &str, index: u32) -> Option<String> {
     let out: ArgOutStr = con
-        .exec_instance_method::<DdvClass, _>(path, method, Arg2 { arg2: 1 })
+        .exec_instance_method::<DdvClass, _>(path, method, Arg2 { arg2: index })
         .ok()?;
     let value = out.argr.trim_matches('\0').trim().to_string();
     if value.is_empty() { None } else { Some(value) }
+}
+
+fn pick_active_row<T, F>(rows: Vec<T>, preferred_instance: Option<&str>, meta: F) -> Option<T>
+where
+    F: Fn(&T) -> (Option<&str>, Option<bool>),
+{
+    if let Some(target) = preferred_instance {
+        if let Some(index) = rows.iter().position(|row| {
+            let (name, active) = meta(row);
+            active != Some(false) && name.is_some_and(|n| n.eq_ignore_ascii_case(target))
+        }) {
+            return Some(rows.into_iter().nth(index).unwrap());
+        }
+    }
+    if let Some(index) = rows.iter().position(|row| meta(row).1 == Some(true)) {
+        return Some(rows.into_iter().nth(index).unwrap());
+    }
+    rows.into_iter().next()
 }
 
 fn valid_temperature(raw: Option<u32>) -> Option<f32> {
@@ -281,16 +305,90 @@ fn signed_16(value: u32) -> i32 {
     value as i32
 }
 
+fn valid_ddv_current_a(raw: u32) -> Option<f32> {
+    let ma = signed_16(raw);
+    if (-30_000..=30_000).contains(&ma) {
+        Some(ma as f32 / 1000.0)
+    } else {
+        None
+    }
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 fn decode_date(raw: Option<u32>) -> Option<String> {
     let raw = raw?;
     let day = raw & 0x1F;
     let month = (raw >> 5) & 0x0F;
     let year = ((raw >> 9) & 0x7F) + 1980;
-    if (1..=31).contains(&day) && (1..=12).contains(&month) && (1980..=2100).contains(&year) {
+    if (1980..=2100).contains(&year)
+        && (1..=12).contains(&month)
+        && (1..=days_in_month(year, month)).contains(&day)
+    {
         Some(format!("{year:04}-{month:02}-{day:02}"))
     } else {
         None
     }
+}
+
+fn resolve_power_state(
+    ac_online: bool,
+    raw_charging: bool,
+    raw_discharging: bool,
+    mut charge_power_w: Option<f32>,
+    mut discharge_power_w: Option<f32>,
+    percent: Option<f32>,
+) -> (BatteryStatus, Option<f32>, Option<f32>) {
+    let mut charging = raw_charging || charge_power_w.is_some();
+    let mut discharging = raw_discharging || discharge_power_w.is_some();
+
+    // Disambiguate contradictory ACPI flags where both bits are asserted.
+    if charging && discharging {
+        if ac_online && charge_power_w.is_some() && discharge_power_w.is_none() {
+            discharging = false;
+        } else if !ac_online || discharge_power_w.is_some() {
+            charging = false;
+        } else {
+            discharging = false;
+        }
+    }
+
+    if discharging {
+        charge_power_w = None;
+    } else if charging {
+        discharge_power_w = None;
+    }
+
+    let status = if charging {
+        BatteryStatus::Charging
+    } else if ac_online {
+        if percent.unwrap_or(0.0) >= 99.5 {
+            BatteryStatus::Full
+        } else {
+            BatteryStatus::AcConnected
+        }
+    } else if discharging {
+        BatteryStatus::Discharging
+    } else if percent.is_some() {
+        BatteryStatus::OnBattery
+    } else {
+        BatteryStatus::Unknown
+    };
+
+    (status, charge_power_w, discharge_power_w)
 }
 
 fn chemistry_name(code: Option<u32>) -> Option<String> {
@@ -311,6 +409,8 @@ pub struct BatteryReader {
     static_info: StaticInfo,
     static_ts: Option<Instant>,
     ddv_path: Option<String>,
+    ddv_index: u32,
+    active_instance: Option<String>,
 }
 
 impl BatteryReader {
@@ -319,7 +419,21 @@ impl BatteryReader {
             static_info: StaticInfo::default(),
             static_ts: None,
             ddv_path: None,
+            ddv_index: 1,
+            active_instance: None,
         }
+    }
+
+    fn discover_ddv_slot(con: &WMIConnection, path: &str) -> u32 {
+        for index in [1u32, 2, 3, 0] {
+            if let Some(raw) = ddv_u32_at(con, path, "BatteryVoltage", index) {
+                let mv = raw & 0xFFFF;
+                if (5000..=25000).contains(&mv) {
+                    return index;
+                }
+            }
+        }
+        1
     }
 
     fn refresh_static(&mut self, con: &WMIConnection) {
@@ -332,44 +446,68 @@ impl BatteryReader {
         }
         self.static_ts = Some(Instant::now());
         if self.ddv_path.is_none() {
-            self.ddv_path = con.get::<DdvInstance>().ok().map(|instance| instance.path);
+            if let Some(path) = con.get::<DdvInstance>().ok().map(|instance| instance.path) {
+                self.ddv_index = Self::discover_ddv_slot(con, &path);
+                self.ddv_path = Some(path);
+            }
         }
         let ddv_path = self.ddv_path.clone();
+        let ddv_index = self.ddv_index;
+
+        let battery_instances = con
+            .raw_query::<BatteryIdentityRow>("SELECT InstanceName, Active FROM BatteryStatus")
+            .unwrap_or_default();
+        let battery_instance = single_active_battery(&battery_instances).map(str::to_string);
+        self.active_instance = battery_instance.clone();
+        let preferred = self.active_instance.as_deref();
 
         let mut info = StaticInfo::default();
         if let Some(row) = con
             .raw_query::<BatteryStaticRow>(
-                "SELECT DesignedCapacity, DeviceName FROM BatteryStaticData",
+                "SELECT InstanceName, Active, DesignedCapacity, DeviceName FROM BatteryStaticData",
             )
             .ok()
-            .and_then(|rows| rows.into_iter().next())
+            .and_then(|rows| {
+                pick_active_row(rows, preferred, |r| (r.instance_name.as_deref(), r.active))
+            })
         {
             if let Some(capacity) = row.designed_capacity {
                 if capacity > 0 {
                     info.design_wh = Some(capacity as f32 / 1000.0);
                 }
             }
-            info.model = row.device_name;
+            info.model = row
+                .device_name
+                .map(|s| s.trim_matches('\0').trim().to_string())
+                .filter(|s| !s.is_empty());
         }
         if let Some(row) = con
-            .raw_query::<BatteryChemistryRow>("SELECT Chemistry FROM BatteryStaticData")
+            .raw_query::<BatteryChemistryRow>(
+                "SELECT InstanceName, Active, Chemistry FROM BatteryStaticData",
+            )
             .ok()
-            .and_then(|rows| rows.into_iter().next())
+            .and_then(|rows| {
+                pick_active_row(rows, preferred, |r| (r.instance_name.as_deref(), r.active))
+            })
         {
             info.chemistry = chemistry_name(row.chemistry);
         }
-        if let Ok(row) = con.get::<BatteryFullRow>() {
+        if let Some(row) = con
+            .raw_query::<BatteryFullRow>(
+                "SELECT InstanceName, Active, FullChargedCapacity FROM BatteryFullChargedCapacity",
+            )
+            .ok()
+            .and_then(|rows| {
+                pick_active_row(rows, preferred, |r| (r.instance_name.as_deref(), r.active))
+            })
+        {
             if let Some(capacity) = row.full_charged_capacity {
                 if capacity > 0 {
                     info.full_wh = Some(capacity as f32 / 1000.0);
                 }
             }
         }
-        let battery_instances = con
-            .raw_query::<BatteryIdentityRow>("SELECT InstanceName, Active FROM BatteryStatus")
-            .unwrap_or_default();
-        let battery_instance = single_active_battery(&battery_instances);
-        let wmi_cycles = battery_instance.and_then(|instance| {
+        let wmi_cycles = preferred.and_then(|instance| {
             let rows = con
                 .raw_query::<BatteryCycleRow>(
                     "SELECT InstanceName, Active, CycleCount FROM BatteryCycleCount",
@@ -381,15 +519,15 @@ impl BatteryReader {
         // DDV fills in fields the standard ACPI class may not expose.
         let design_mah = ddv_path
             .as_deref()
-            .and_then(|path| ddv_u32(con, path, "BatteryDesignCapacity"))
+            .and_then(|path| ddv_u32_at(con, path, "BatteryDesignCapacity", ddv_index))
             .map(|v| v & 0xFFFF);
         let full_mah = ddv_path
             .as_deref()
-            .and_then(|path| ddv_u32(con, path, "BatteryFullChargeCapacity"))
+            .and_then(|path| ddv_u32_at(con, path, "BatteryFullChargeCapacity", ddv_index))
             .map(|v| v & 0xFFFF);
         let design_mv = ddv_path
             .as_deref()
-            .and_then(|path| ddv_u32(con, path, "BatteryDesignVoltage"))
+            .and_then(|path| ddv_u32_at(con, path, "BatteryDesignVoltage", ddv_index))
             .map(|v| v & 0xFFFF);
         if let (Some(design), Some(voltage)) = (design_mah, design_mv) {
             if design > 0 && (5000..=25000).contains(&voltage) {
@@ -407,7 +545,7 @@ impl BatteryReader {
         // active ACPI battery and one unambiguous, present DDV battery. A WMI
         // zero must not prevent this query, and an empty DDV slot is not a real
         // zero cycle report. See docs.kernel.org/wmi/devices/dell-wmi-ddv.html.
-        let ddv_cycles = battery_instance.and_then(|_| {
+        let ddv_cycles = preferred.and_then(|_| {
             let path = ddv_path.as_deref()?;
             let reports: Vec<_> = (1..=3)
                 .filter_map(|index| {
@@ -422,7 +560,7 @@ impl BatteryReader {
         });
         let preferred_cycles = resolve_cycle_count(wmi_cycles, ddv_cycles, None);
         let device_cycles = if preferred_cycles.unwrap_or(0) == 0 {
-            battery_instance
+            preferred
                 .and_then(|instance| matching_device_cycles(&battery_device::query(), instance))
         } else {
             None
@@ -431,23 +569,23 @@ impl BatteryReader {
         if info.chemistry.is_none() {
             info.chemistry = ddv_path
                 .as_deref()
-                .and_then(|path| ddv_string(con, path, "BatteryChemistryValue"))
+                .and_then(|path| ddv_string_at(con, path, "BatteryChemistryValue", ddv_index))
                 .map(|value| match value.as_str() {
-                    "Li-I" => "Li-ion".to_string(),
-                    "LiP" => "Li-Po".to_string(),
+                    "Li-I" | "LION" => "Li-ion".to_string(),
+                    "LiP" | "LIPO" => "Li-Po".to_string(),
                     _ => value,
                 });
         }
         if info.manufacture_date.is_none() {
             info.manufacture_date = ddv_path
                 .as_deref()
-                .and_then(|path| ddv_u32(con, path, "BatteryManufactureDate"))
+                .and_then(|path| ddv_u32_at(con, path, "BatteryManufactureDate", ddv_index))
                 .and_then(|raw| decode_date(Some(raw)));
         }
         if info.model.is_none() {
             info.model = ddv_path
                 .as_deref()
-                .and_then(|path| ddv_string(con, path, "BatteryManufactureName"));
+                .and_then(|path| ddv_string_at(con, path, "BatteryManufactureName", ddv_index));
         }
         self.static_info = info;
     }
@@ -466,32 +604,41 @@ impl BatteryReader {
             ..Default::default()
         };
 
-        let std = con.get::<BatteryStatusRow>().ok();
+        let preferred = self.active_instance.as_deref();
+        let std = con
+            .raw_query::<BatteryStatusRow>(
+                "SELECT InstanceName, Active, PowerOnline, Charging, Discharging, ChargeRate, DischargeRate, Voltage, RemainingCapacity FROM BatteryStatus",
+            )
+            .ok()
+            .and_then(|rows| {
+                pick_active_row(rows, preferred, |r| (r.instance_name.as_deref(), r.active))
+            });
         let ddv_path = self.ddv_path.clone();
+        let ddv_index = self.ddv_index;
         if ddv_path.is_some() {
             snapshot.source = "Dell DDV + Windows WMI".to_string();
         }
         let ddv_voltage = ddv_path
             .as_deref()
-            .and_then(|path| ddv_u32(con, path, "BatteryVoltage"))
+            .and_then(|path| ddv_u32_at(con, path, "BatteryVoltage", ddv_index))
             .map(|v| (v & 0xFFFF) as f32 / 1000.0);
         let ddv_current = ddv_path
             .as_deref()
-            .and_then(|path| ddv_u32(con, path, "BatteryCurrent"))
-            .map(|v| signed_16(v) as f32 / 1000.0);
+            .and_then(|path| ddv_u32_at(con, path, "BatteryCurrent", ddv_index))
+            .and_then(valid_ddv_current_a);
         let ddv_temp = valid_temperature(
             ddv_path
                 .as_deref()
-                .and_then(|path| ddv_u32(con, path, "BatteryTemperature")),
+                .and_then(|path| ddv_u32_at(con, path, "BatteryTemperature", ddv_index)),
         );
         let ddv_soc = ddv_path
             .as_deref()
-            .and_then(|path| ddv_u32(con, path, "BatteryRelativeStateOfCharge"))
+            .and_then(|path| ddv_u32_at(con, path, "BatteryRelativeStateOfCharge", ddv_index))
             .map(|v| (v & 0xFFFF) as f32)
             .filter(|v| (0.0..=100.0).contains(v));
 
-        let charging = std.as_ref().and_then(|s| s.charging).unwrap_or(false);
-        let discharging = std.as_ref().and_then(|s| s.discharging).unwrap_or(false);
+        let raw_charging = std.as_ref().and_then(|s| s.charging).unwrap_or(false);
+        let raw_discharging = std.as_ref().and_then(|s| s.discharging).unwrap_or(false);
         let ac_online = std.as_ref().and_then(|s| s.power_online).unwrap_or(false);
         snapshot.ac_online = ac_online;
 
@@ -516,7 +663,15 @@ impl BatteryReader {
         }
         if let Some(temp) = ddv_temp {
             snapshot.temperature_c = Some(temp);
-        } else if let Ok(row) = con.get::<BatteryTemperatureRow>() {
+        } else if let Some(row) = con
+            .raw_query::<BatteryTemperatureRow>(
+                "SELECT InstanceName, Active, Temperature FROM BatteryTemperature",
+            )
+            .ok()
+            .and_then(|rows| {
+                pick_active_row(rows, preferred, |r| (r.instance_name.as_deref(), r.active))
+            })
+        {
             snapshot.temperature_c = valid_temperature(row.temperature);
         }
 
@@ -544,36 +699,24 @@ impl BatteryReader {
             && snapshot.voltage_v.is_some()
         {
             let power = snapshot.current_a.unwrap() * snapshot.voltage_v.unwrap();
-            if power < 0.0 {
+            if power < -0.05 {
                 snapshot.discharge_power_w = Some(-power);
-            } else if power > 0.0 {
+            } else if power > 0.05 {
                 snapshot.charge_power_w = Some(power);
             }
         }
 
-        let charging = charging || snapshot.charge_power_w.is_some();
-        let discharging = discharging || snapshot.discharge_power_w.is_some();
-        if discharging {
-            snapshot.charge_power_w = None;
-        } else if charging {
-            snapshot.discharge_power_w = None;
-        }
-
-        snapshot.status = if charging {
-            BatteryStatus::Charging
-        } else if ac_online {
-            if snapshot.percent.unwrap_or(0.0) >= 99.5 {
-                BatteryStatus::Full
-            } else {
-                BatteryStatus::AcConnected
-            }
-        } else if discharging {
-            BatteryStatus::Discharging
-        } else if snapshot.percent.is_some() {
-            BatteryStatus::OnBattery
-        } else {
-            BatteryStatus::Unknown
-        };
+        let (status, charge_w, discharge_w) = resolve_power_state(
+            ac_online,
+            raw_charging,
+            raw_discharging,
+            snapshot.charge_power_w,
+            snapshot.discharge_power_w,
+            snapshot.percent,
+        );
+        snapshot.status = status;
+        snapshot.charge_power_w = charge_w;
+        snapshot.discharge_power_w = discharge_w;
 
         if let (Some(full), Some(design)) = (snapshot.full_wh, snapshot.design_wh) {
             if design > 0.0 {
@@ -597,6 +740,7 @@ impl BatteryReader {
 pub struct RuntimeEstimator {
     smoothed_power: Option<f64>,
     last_update: Option<Instant>,
+    transient_misses: u8,
 }
 
 impl RuntimeEstimator {
@@ -604,6 +748,7 @@ impl RuntimeEstimator {
         Self {
             smoothed_power: None,
             last_update: None,
+            transient_misses: 0,
         }
     }
 
@@ -617,27 +762,43 @@ impl RuntimeEstimator {
         if !discharging {
             self.smoothed_power = None;
             self.last_update = Some(now);
+            self.transient_misses = 0;
             return None;
         }
-        let power = discharge_power_w? as f64;
-        if power < 0.3 {
-            return None;
-        }
-        let dt = self
-            .last_update
-            .map(|last| last.elapsed().as_secs_f64().clamp(0.1, 10.0))
-            .unwrap_or(1.0);
-        self.last_update = Some(now);
-        let alpha = 1.0 - (-dt / 20.0).exp();
-        self.smoothed_power = Some(match self.smoothed_power {
-            Some(old) => old + alpha * (power - old),
-            None => power,
-        });
+        let valid_power = discharge_power_w
+            .map(|p| p as f64)
+            .filter(|p| p.is_finite() && *p >= 0.3);
+        let power = match valid_power {
+            Some(power) => {
+                self.transient_misses = 0;
+                let dt = self
+                    .last_update
+                    .map(|last| last.elapsed().as_secs_f64().clamp(0.1, 10.0))
+                    .unwrap_or(1.0);
+                self.last_update = Some(now);
+                let alpha = 1.0 - (-dt / 20.0).exp();
+                let smoothed = match self.smoothed_power {
+                    Some(old) => old + alpha * (power - old),
+                    None => power,
+                };
+                self.smoothed_power = Some(smoothed);
+                smoothed
+            }
+            None => {
+                self.transient_misses = self.transient_misses.saturating_add(1);
+                if self.transient_misses <= 2 {
+                    self.smoothed_power?
+                } else {
+                    self.smoothed_power = None;
+                    return None;
+                }
+            }
+        };
         let remaining = remaining_wh? as f64;
         if remaining <= 0.0 {
             return None;
         }
-        let hours = remaining / self.smoothed_power?;
+        let hours = remaining / power;
         if hours.is_finite() && hours > 0.0 {
             Some(hours.min(48.0))
         } else {
@@ -836,5 +997,50 @@ mod tests {
     fn no_estimate_without_remaining_energy() {
         let mut estimator = RuntimeEstimator::new();
         assert!(estimator.update(true, None, Some(10.0)).is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_calendar_dates_and_out_of_range_current() {
+        let feb_31 = ((2026 - 1980) << 9) | (2 << 5) | 31;
+        let feb_29_leap = ((2024 - 1980) << 9) | (2 << 5) | 29;
+        assert_eq!(super::decode_date(Some(feb_31)), None);
+        assert_eq!(
+            super::decode_date(Some(feb_29_leap)).as_deref(),
+            Some("2024-02-29")
+        );
+        assert_eq!(super::valid_ddv_current_a(0x7FFF), None);
+        assert_eq!(super::valid_ddv_current_a(0x8000), None);
+        assert_eq!(super::valid_ddv_current_a(0xFA00), Some(-1.536));
+    }
+
+    #[test]
+    fn resolves_contradictory_charging_and_discharging_flags() {
+        let (status, chg, dis) = super::resolve_power_state(
+            false,
+            true,
+            true,
+            Some(10.0),
+            Some(18.0),
+            Some(50.0),
+        );
+        assert_eq!(status, super::BatteryStatus::Discharging);
+        assert_eq!(chg, None);
+        assert_eq!(dis, Some(18.0));
+
+        let (status, chg, dis) =
+            super::resolve_power_state(true, true, true, Some(45.0), None, Some(50.0));
+        assert_eq!(status, super::BatteryStatus::Charging);
+        assert_eq!(chg, Some(45.0));
+        assert_eq!(dis, None);
+    }
+
+    #[test]
+    fn tolerates_brief_transient_power_glitch_without_flicker() {
+        let mut estimator = RuntimeEstimator::new();
+        let initial = estimator.update(true, Some(50.0), Some(10.0)).unwrap();
+        assert!((initial - 5.0).abs() < 0.01);
+        assert!(estimator.update(true, Some(50.0), None).is_some());
+        assert!(estimator.update(true, Some(50.0), Some(0.1)).is_some());
+        assert!(estimator.update(true, Some(50.0), None).is_none());
     }
 }

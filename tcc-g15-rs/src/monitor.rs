@@ -1,7 +1,7 @@
 //! Readable horizontal monitor next to the Windows taskbar.
 //!
-//! Notification-area slots are square. Use a separate tool window instead of
-//! squeezing a dashboard into an icon or modifying Explorer's private layout.
+//! Supports both the Precision Telemetry capsule style and the Windows 11
+//! Fluent flyout style with transparent rounded corners.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -13,24 +13,21 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsZoomed, WS_CAPTION, WS_THICKFRAME,
+    FindWindowW, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, WS_CAPTION, WS_THICKFRAME,
 };
 use windows::core::w;
 
+use crate::awcc::ThermalMode;
 use crate::backend::SystemState;
+use crate::battery::BatteryStatus;
 use crate::i18n::I18n;
 #[cfg(test)]
 use crate::i18n::Language;
+use crate::theme::{ThemePalette, UiTheme};
 
-const WIDTH: f32 = 468.0;
-const HEIGHT: f32 = 58.0;
-const BG: Color32 = Color32::from_rgb(25, 29, 36);
-const MUTED: Color32 = Color32::from_rgb(159, 171, 189);
-const TEXT: Color32 = Color32::from_rgb(239, 244, 251);
-const BLUE: Color32 = Color32::from_rgb(91, 188, 247);
-const GREEN: Color32 = Color32::from_rgb(86, 211, 154);
-const AMBER: Color32 = Color32::from_rgb(255, 194, 93);
+const WIDTH: f32 = 486.0;
+const HEIGHT: f32 = 56.0;
 
 pub enum Action {
     Open,
@@ -45,6 +42,8 @@ pub struct Monitor {
     window_icon: std::sync::Arc<egui::IconData>,
     needs_dock: bool,
     last_scale: f32,
+    last_zoom: f32,
+    last_visible: Option<bool>,
 }
 
 impl Default for Monitor {
@@ -60,6 +59,8 @@ impl Default for Monitor {
             ),
             needs_dock: true,
             last_scale: 0.0,
+            last_zoom: 0.0,
+            last_visible: None,
         }
     }
 }
@@ -73,7 +74,15 @@ impl Monitor {
         self.needs_dock = true;
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, state: &SystemState, i18n: I18n, scale: f32) {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        state: &SystemState,
+        mode: ThermalMode,
+        i18n: I18n,
+        scale: f32,
+        theme: UiTheme,
+    ) {
         if self.icon.is_none() {
             if let Ok(image) = image::load_from_memory(include_bytes!("../icons/gaugeIcon.png")) {
                 let image = image.to_rgba8();
@@ -87,145 +96,197 @@ impl Monitor {
                 ));
             }
         }
-        // The main window also scales when resized. The monitor only follows
-        // Windows text scaling, so compensate for the shared egui zoom factor.
-        let unit = scale / ctx.zoom_factor();
+        let monitor_id = egui::ViewportId::from_hash_of("tcc-monitor");
+        let zoom = ctx.zoom_factor();
+        let unit = scale / zoom;
+        let visible = !fullscreen_foreground();
         let mut builder = egui::ViewportBuilder::default()
             .with_title("TCC G15 Monitor")
             .with_inner_size([WIDTH * unit, HEIGHT * unit])
             .with_decorations(false)
+            .with_transparent(true)
             .with_resizable(false)
             .with_taskbar(false)
             .with_active(false)
             .with_always_on_top()
             .with_icon(self.window_icon.clone())
-            .with_visible(!fullscreen_foreground());
-        if self.needs_dock || (scale - self.last_scale).abs() > 0.01 {
-            if let Some(position) = dock_position(ctx.zoom_factor(), scale) {
+            .with_visible(visible);
+        if self.last_visible != Some(visible) {
+            self.last_visible = Some(visible);
+            ctx.send_viewport_cmd_to(monitor_id, egui::ViewportCommand::Visible(visible));
+        }
+        if self.needs_dock
+            || (scale - self.last_scale).abs() > 0.01
+            || (zoom - self.last_zoom).abs() > 0.01
+        {
+            if let Some(position) = dock_position(zoom, scale) {
                 builder = builder.with_position(position);
                 ctx.send_viewport_cmd_to(
-                    egui::ViewportId::from_hash_of("tcc-monitor"),
+                    monitor_id,
                     egui::ViewportCommand::OuterPosition(position),
                 );
             }
             self.needs_dock = false;
             self.last_scale = scale;
+            self.last_zoom = zoom;
         }
         let state = state.clone();
         let tx = self.tx.clone();
         let icon = self.icon.clone();
-        ctx.show_viewport_deferred(
-            egui::ViewportId::from_hash_of("tcc-monitor"),
-            builder,
-            move |ui, _| {
-                let ctx = ui.ctx().clone();
-                let unit = scale / ctx.zoom_factor();
-                let rect = ctx.viewport_rect();
-                ui.painter().rect_filled(rect, 8.0 * unit, BG);
-                ui.painter().rect_stroke(
-                    rect.shrink(0.5 * unit),
-                    8.0 * unit,
-                    egui::Stroke::new(unit, Color32::from_rgb(61, 75, 94)),
-                    egui::StrokeKind::Inside,
+        ctx.show_viewport_deferred(monitor_id, builder, move |ui, _| {
+            let ctx = ui.ctx().clone();
+            let unit = scale / ctx.zoom_factor();
+            let rect = ctx.viewport_rect();
+            let p = theme.palette();
+            let is_gmode = mode == ThermalMode::GMode;
+            let corner_radius = match theme {
+                UiTheme::Telemetry => (rect.height() * 0.5).min(28.0 * unit),
+                UiTheme::Fluent => 11.0 * unit,
+            };
+            let border_color = if is_gmode {
+                p.gmode.gamma_multiply(0.85)
+            } else {
+                p.monitor_border
+            };
+
+            let bg_rect = rect.shrink(0.5 * unit);
+            ui.painter()
+                .rect_filled(bg_rect, corner_radius, p.monitor_bg);
+            ui.painter().rect_stroke(
+                bg_rect,
+                corner_radius,
+                egui::Stroke::new(1.0 * unit, border_color),
+                egui::StrokeKind::Inside,
+            );
+
+            if let Some(icon) = &icon {
+                let logo_x = match theme {
+                    UiTheme::Telemetry => rect.left() + 26.0 * unit,
+                    UiTheme::Fluent => rect.left() + 24.0 * unit,
+                };
+                let logo = Rect::from_center_size(
+                    Pos2::new(logo_x, rect.center().y),
+                    Vec2::splat(26.0 * unit),
                 );
-                if let Some(icon) = &icon {
-                    let logo = Rect::from_center_size(
-                        Pos2::new(rect.left() + 25.0 * unit, rect.center().y),
-                        Vec2::splat(30.0 * unit),
+                ui.painter().image(
+                    icon.id(),
+                    logo,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+
+            let left = match theme {
+                UiTheme::Telemetry => {
+                    let dot_color = if is_gmode { p.gmode } else { p.accent };
+                    ui.painter().circle_filled(
+                        Pos2::new(rect.left() + 47.0 * unit, rect.center().y),
+                        3.5 * unit,
+                        dot_color,
                     );
-                    ui.painter().image(
-                        icon.id(),
-                        logo,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
+                    rect.left() + 58.0 * unit
+                }
+                UiTheme::Fluent => rect.left() + 46.0 * unit,
+            };
+
+            // Leading divider separating the logo badge from the metrics strip.
+            ui.painter().line_segment(
+                [
+                    Pos2::new(left, rect.top() + 13.0 * unit),
+                    Pos2::new(left, rect.bottom() - 13.0 * unit),
+                ],
+                egui::Stroke::new(1.0 * unit, p.monitor_divider),
+            );
+
+            let right_pad = match theme {
+                UiTheme::Telemetry => 14.0 * unit,
+                UiTheme::Fluent => 8.0 * unit,
+            };
+            let metrics = metrics(&state, &i18n, &p);
+            let cell_width = (rect.right() - right_pad - left) / metrics.len() as f32;
+            for (index, (caption, value, color)) in metrics.iter().enumerate() {
+                let x = left + cell_width * (index as f32 + 0.5);
+                if index > 0 {
+                    let divider = left + cell_width * index as f32;
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(divider, rect.top() + 15.0 * unit),
+                            Pos2::new(divider, rect.bottom() - 15.0 * unit),
+                        ],
+                        egui::Stroke::new(1.0 * unit, p.monitor_divider),
                     );
                 }
-                let metrics = metrics(&state, &i18n);
-                let left = rect.left() + 49.0 * unit;
-                let cell_width = (rect.width() - 57.0 * unit) / metrics.len() as f32;
-                for (index, (caption, value, color)) in metrics.iter().enumerate() {
-                    let x = left + cell_width * (index as f32 + 0.5);
-                    if index > 0 {
-                        let divider = left + cell_width * index as f32;
-                        ui.painter().line_segment(
-                            [
-                                Pos2::new(divider, rect.top() + 14.0 * unit),
-                                Pos2::new(divider, rect.bottom() - 14.0 * unit),
-                            ],
-                            egui::Stroke::new(unit, Color32::from_rgb(49, 60, 76)),
-                        );
+                ui.painter().text(
+                    Pos2::new(x, rect.top() + 16.0 * unit),
+                    Align2::CENTER_CENTER,
+                    caption,
+                    FontId::proportional(9.5 * unit),
+                    p.muted,
+                );
+                ui.painter().text(
+                    Pos2::new(x, rect.top() + 36.5 * unit),
+                    Align2::CENTER_CENTER,
+                    value,
+                    FontId::proportional(15.5 * unit),
+                    *color,
+                );
+            }
+
+            let response = ui
+                .interact(
+                    rect,
+                    ui.scope_id().with("monitor-drag"),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_text(i18n.tr(
+                    "Drag to move · Double-click to open · Right-click for options",
+                    "拖动调整位置 · 双击打开主界面 · 右键设置",
+                ));
+            if response.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if response.double_clicked() {
+                let _ = tx.send(Action::Open);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            response.context_menu(|ui| {
+                for (label, action) in [
+                    (i18n.tr("Open control panel", "打开主界面"), Action::Open),
+                    (
+                        i18n.tr("Dock above taskbar", "归位到任务栏上方"),
+                        Action::Dock,
+                    ),
+                    (i18n.tr("Hide monitor", "隐藏监控条"), Action::Hide),
+                ] {
+                    if ui.button(label).clicked() {
+                        let _ = tx.send(action);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        ui.close();
                     }
-                    ui.painter().text(
-                        Pos2::new(x, rect.top() + 15.0 * unit),
-                        Align2::CENTER_CENTER,
-                        caption,
-                        FontId::proportional(10.0 * unit),
-                        MUTED,
-                    );
-                    ui.painter().text(
-                        Pos2::new(x, rect.top() + 37.0 * unit),
-                        Align2::CENTER_CENTER,
-                        value,
-                        FontId::proportional(17.0 * unit),
-                        *color,
-                    );
                 }
-                let response = ui
-                    .interact(
-                        rect,
-                        ui.scope_id().with("monitor-drag"),
-                        Sense::click_and_drag(),
-                    )
-                    .on_hover_text(i18n.tr(
-                        "Drag to move · Double-click to open · Right-click for options",
-                        "拖动调整位置 · 双击打开主界面 · 右键设置",
-                    ));
-                if response.drag_started() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                if response.double_clicked() {
-                    let _ = tx.send(Action::Open);
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                }
-                response.context_menu(|ui| {
-                    for (label, action) in [
-                        (i18n.tr("Open control panel", "打开主界面"), Action::Open),
-                        (
-                            i18n.tr("Dock above taskbar", "归位到任务栏上方"),
-                            Action::Dock,
-                        ),
-                        (i18n.tr("Hide monitor", "隐藏监控条"), Action::Hide),
-                    ] {
-                        if ui.button(label).clicked() {
-                            let _ = tx.send(action);
-                            ctx.request_repaint_of(egui::ViewportId::ROOT);
-                            ui.close();
-                        }
-                    }
-                });
-                if ctx.input(|i| i.viewport().close_requested()) {
-                    let _ = tx.send(Action::Hide);
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                }
-                ctx.request_repaint_after(Duration::from_millis(500));
-            },
-        );
+            });
+            if ctx.input(|i| i.viewport().close_requested()) {
+                let _ = tx.send(Action::Hide);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            ctx.request_repaint_after(Duration::from_millis(500));
+        });
     }
 }
 
-fn metrics(state: &SystemState, i18n: &I18n) -> Vec<(String, String, Color32)> {
+fn metrics(state: &SystemState, i18n: &I18n, p: &ThemePalette) -> Vec<(String, String, Color32)> {
     let battery = &state.battery;
     let on_battery = battery.available && !battery.ac_online;
     let mut values = vec![
         (
             "CPU".to_owned(),
             temperature(state.cpu_temp.map(|v| v as f32)),
-            temp_color(state.cpu_temp.map(|v| v as f32)),
+            p.cpu_temp_color(state.cpu_temp.map(|v| v as f32)),
         ),
         (
             "GPU".to_owned(),
             temperature(state.gpu_temp.map(|v| v as f32)),
-            temp_color(state.gpu_temp.map(|v| v as f32)),
+            p.gpu_temp_color(state.gpu_temp.map(|v| v as f32)),
         ),
         (
             battery
@@ -236,46 +297,63 @@ fn metrics(state: &SystemState, i18n: &I18n) -> Vec<(String, String, Color32)> {
                 .temperature_c
                 .map(|v| format!("{v:.1}°C"))
                 .unwrap_or_else(|| "--°C".into()),
-            temp_color(battery.temperature_c),
+            p.battery_temp_color(battery.temperature_c),
         ),
     ];
     values.push(if on_battery {
         (
-            i18n.tr("DISCHARGE", "放电功率").to_owned(),
+            i18n.tr("DISCHARGE", "放电").to_owned(),
             battery
                 .discharge_power_w
                 .filter(|v| v.is_finite() && *v >= 0.0 && *v < 1000.0)
                 .map(|v| format!("{v:.1}W"))
                 .unwrap_or_else(|| "--W".into()),
-            AMBER,
+            p.warn,
         )
+    } else if battery.ac_online {
+        if let Some(chg) = battery
+            .charge_power_w
+            .filter(|v| v.is_finite() && *v > 0.1 && *v < 1000.0)
+        {
+            (
+                i18n.tr("CHARGE", "充电").to_owned(),
+                format!("+{chg:.1}W"),
+                p.ok,
+            )
+        } else {
+            (i18n.tr("POWER", "供电").to_owned(), "AC".to_owned(), p.accent)
+        }
     } else {
         (
             i18n.tr("POWER", "供电").to_owned(),
-            if battery.ac_online { "AC" } else { "--" }.to_owned(),
-            BLUE,
+            "--".to_owned(),
+            p.muted,
         )
     });
     values.push(if on_battery {
         (
-            i18n.tr("REMAINING", "剩余续航").to_owned(),
+            i18n.tr("REMAIN", "续航").to_owned(),
             state
                 .runtime_hours
                 .filter(|h| h.is_finite() && *h > 0.0)
                 .map(short_runtime)
                 .unwrap_or_else(|| "--".into()),
-            GREEN,
+            p.ok_soft,
         )
     } else {
+        let status_label = if battery.ac_online {
+            match battery.status {
+                BatteryStatus::Charging => i18n.tr("Charging", "充电中"),
+                BatteryStatus::Full => i18n.tr("Full", "已充满"),
+                _ => i18n.tr("Plugged in", "已接通"),
+            }
+        } else {
+            "--"
+        };
         (
             i18n.tr("STATUS", "状态").to_owned(),
-            if battery.ac_online {
-                i18n.tr("Plugged in", "已接通")
-            } else {
-                "--"
-            }
-            .to_owned(),
-            TEXT,
+            status_label.to_owned(),
+            p.text,
         )
     });
     values
@@ -290,15 +368,6 @@ fn temperature(value: Option<f32>) -> String {
     value
         .map(|v| format!("{v:.0}°C"))
         .unwrap_or_else(|| "--°C".into())
-}
-
-fn temp_color(value: Option<f32>) -> Color32 {
-    match value {
-        Some(t) if t >= 85.0 => Color32::from_rgb(255, 111, 111),
-        Some(t) if t >= 72.0 => AMBER,
-        Some(_) => GREEN,
-        None => MUTED,
-    }
 }
 
 fn primary_monitor() -> Option<(MONITORINFO, f32)> {
@@ -330,13 +399,24 @@ fn dock_position(zoom: f32, scale: f32) -> Option<Pos2> {
 fn fullscreen_foreground() -> bool {
     unsafe {
         let foreground = GetForegroundWindow();
-        if foreground.is_invalid() || IsZoomed(foreground).as_bool() {
+        if foreground.is_invalid() {
             return false;
         }
         let mut pid = 0;
         GetWindowThreadProcessId(foreground, Some(&mut pid));
         if pid == std::process::id() {
             return false;
+        }
+        let mut class_buf = [0u16; 64];
+        let class_len = GetClassNameW(foreground, &mut class_buf);
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if matches!(
+                class_name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return false;
+            }
         }
         let style = GetWindowLongPtrW(foreground, GWL_STYLE) as u32;
         if style & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0 {
@@ -373,7 +453,8 @@ mod tests {
             runtime_hours: Some(13.0),
             ..Default::default()
         };
-        let result = metrics(&state, &I18n::new(Language::Chinese));
+        let p = UiTheme::Telemetry.palette();
+        let result = metrics(&state, &I18n::new(Language::Chinese), &p);
         assert_eq!(result[3].1, "AC");
         assert_eq!(result[4].1, "已接通");
     }
@@ -390,8 +471,17 @@ mod tests {
             runtime_hours: Some(2.02),
             ..Default::default()
         };
-        let result = metrics(&state, &I18n::new(Language::Chinese));
+        let p = UiTheme::Fluent.palette();
+        let result = metrics(&state, &I18n::new(Language::Chinese), &p);
         assert_eq!(result[3].1, "18.6W");
         assert_eq!(result[4].1, "2:01");
+    }
+
+    #[test]
+    fn battery_temperature_uses_battery_safe_thresholds() {
+        let p = UiTheme::Telemetry.palette();
+        assert_eq!(p.battery_temp_color(Some(35.0)), p.ok);
+        assert_eq!(p.battery_temp_color(Some(41.0)), p.warn);
+        assert_eq!(p.battery_temp_color(Some(46.0)), p.danger);
     }
 }

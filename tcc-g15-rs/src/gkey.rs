@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const HOTKEY_ID: i32 = 1;
 const DELL_G_KEY: u32 = 0x80;
+const HRESULT_HOTKEY_ALREADY_REGISTERED: i32 = 0x8007_0581_u32 as i32;
 
 pub struct GKeyListener {
     pub events: Receiver<()>,
@@ -34,9 +35,12 @@ impl GKeyListener {
             let registered =
                 unsafe { RegisterHotKey(None, HOTKEY_ID, HOT_KEY_MODIFIERS(0), DELL_G_KEY) };
             if let Err(err) = registered {
-                let _ = ready_tx.send(Err(format!(
-                    "注册 F9/G 键热键失败: {err}. 请尝试以管理员身份运行。"
-                )));
+                let message = if err.code().0 == HRESULT_HOTKEY_ALREADY_REGISTERED {
+                    "F9/G 键已被其他程序占用（如旧版 tcc-g15 或 AWCC）".to_string()
+                } else {
+                    format!("注册 F9/G 键热键失败: {err}. 请尝试以管理员身份运行。")
+                };
+                let _ = ready_tx.send(Err(message));
                 return;
             }
 
@@ -46,7 +50,8 @@ impl GKeyListener {
             let mut message = MSG::default();
             loop {
                 let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
-                if !result.as_bool() {
+                // GetMessageW returns >0 on message, 0 on WM_QUIT, and -1 on error.
+                if result.0 <= 0 {
                     break;
                 }
                 if message.message == WM_HOTKEY && message.wParam.0 == HOTKEY_ID as usize {
@@ -97,8 +102,13 @@ mod tests {
     use super::GKeyListener;
 
     #[test]
-    fn dell_g_key_can_be_registered() {
-        let listener = GKeyListener::start().expect("register Dell G-key");
-        drop(listener);
+    fn dell_g_key_can_be_registered_or_reports_conflict_cleanly() {
+        match GKeyListener::start() {
+            Ok(listener) => drop(listener),
+            Err(err) => assert!(
+                err.contains("占用"),
+                "unexpected RegisterHotKey failure: {err}"
+            ),
+        }
     }
 }

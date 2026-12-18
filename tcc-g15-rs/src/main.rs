@@ -2,11 +2,18 @@
 
 use std::sync::Arc;
 
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
+};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{
     IsUserAnAdmin, SetCurrentProcessExplicitAppUserModelID, ShellExecuteW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SetForegroundWindow, ShowWindow,
+};
+use windows::core::{BOOL, PCWSTR};
 
 use tcc_g15_rs::app::App;
 use tcc_g15_rs::autostart;
@@ -14,8 +21,72 @@ use tcc_g15_rs::config::Config;
 use tcc_g15_rs::i18n::{I18n, Language};
 use tcc_g15_rs::system;
 
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn acquire_single_instance(demo: bool) -> Option<SingleInstanceGuard> {
+    let name = wide(if demo {
+        "Local\\TCC_G15_RS_Preview_SingleInstance"
+    } else {
+        "Local\\TCC_G15_RS_SingleInstance"
+    });
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) else {
+            return Some(SingleInstanceGuard(HANDLE::default()));
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            focus_existing_window();
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
+
+unsafe extern "system" fn enum_existing_window(hwnd: HWND, current_pid: LPARAM) -> BOOL {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 || pid == current_pid.0 as u32 {
+        return BOOL(1);
+    }
+    let mut buffer = [0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+    if len <= 0 {
+        return BOOL(1);
+    }
+    let title = String::from_utf16_lossy(&buffer[..len as usize]);
+    if title.starts_with("Dell G15 Thermal Control") || title.starts_with("Dell G15 散热控制") {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+fn focus_existing_window() {
+    let pid = std::process::id();
+    unsafe {
+        let _ = EnumWindows(Some(enum_existing_window), LPARAM(pid as isize));
+    }
+}
+
 fn main() -> eframe::Result<()> {
-    if !is_admin() && std::env::var_os("TCC_G15_DEMO").is_none() {
+    let demo = std::env::var_os("TCC_G15_DEMO").is_some();
+    if !is_admin() && !demo {
         relaunch_elevated();
         return Ok(());
     }
@@ -33,8 +104,12 @@ fn main() -> eframe::Result<()> {
     }
     let start_minimized = args.iter().any(|arg| arg == "--minimized");
 
+    let Some(_instance_guard) = acquire_single_instance(demo) else {
+        return Ok(());
+    };
+
     // Match the installer and Toast shortcuts before creating any native window.
-    let app_id = wide(if std::env::var_os("TCC_G15_DEMO").is_some() {
+    let app_id = wide(if demo {
         "TCC.G15.Rust.Preview"
     } else {
         tcc_g15_rs::toast::AUMID
@@ -59,9 +134,9 @@ fn main() -> eframe::Result<()> {
             .expect("the embedded G15 application icon must be a valid PNG"),
     );
     let viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([620.0 * text_scale, 385.0 * text_scale])
-        .with_min_inner_size([600.0 * text_scale, 370.0 * text_scale])
-        .with_visible(true)
+        .with_inner_size([690.0 * text_scale, 515.0 * text_scale])
+        .with_min_inner_size([620.0 * text_scale, 465.0 * text_scale])
+        .with_visible(!start_minimized)
         .with_title(title)
         .with_icon(icon);
 
@@ -105,11 +180,36 @@ fn relaunch_elevated() {
 }
 
 fn quote_arg(arg: &str) -> String {
-    if arg.contains(' ') || arg.contains('\t') {
-        format!("\"{arg}\"")
-    } else {
-        arg.to_string()
+    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"')) {
+        return arg.to_string();
     }
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..backslashes * 2 + 1 {
+                    quoted.push('\\');
+                }
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    quoted.push('\\');
+                }
+                backslashes = 0;
+                quoted.push(ch);
+            }
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        quoted.push('\\');
+    }
+    quoted.push('"');
+    quoted
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -135,4 +235,17 @@ fn language_from_args() -> Option<Language> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_arg;
+
+    #[test]
+    fn quotes_windows_arguments_safely() {
+        assert_eq!(quote_arg("--minimized"), "--minimized");
+        assert_eq!(quote_arg("C:\\Program Files\\"), "\"C:\\Program Files\\\\\"");
+        assert_eq!(quote_arg("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote_arg(""), "\"\"");
+    }
 }
